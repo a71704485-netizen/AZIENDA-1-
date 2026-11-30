@@ -6,6 +6,7 @@ import { fmtDate, fmtMoney, newKey, STATUS_META, today } from "@/lib/format";
 import { Badge, Btn, Card, Empty, Input, Modal, PageHeader, Select, Textarea } from "@/components/common";
 import { usesPriceZones } from "@/lib/company";
 import { downloadCustomerBalancePdf } from "@/lib/customerBalancePdf.mjs";
+import { calculateCustomerCombinedBalanceCents } from "@/lib/customerBalanceSummary.mjs";
 import { PAYMENT_METHODS, RECEIVING_OPTIONS } from "@/lib/paymentMethods";
 import { canReinstateInvoicePayment, invoicePaymentActionPath } from "@/lib/paymentActions.mjs";
 import { useAuth } from "@/context/AuthContext";
@@ -31,6 +32,7 @@ export default function ClientPayments({ express = false }) {
   const priceZonesEnabled = usesPriceZones(user?.company_id);
   const [customers, setCustomers] = useState([]);
   const [invoices, setInvoices] = useState([]);
+  const [expressInvoices, setExpressInvoices] = useState([]);
   const [query, setQuery] = useState("");
   const [balanceFilter, setBalanceFilter] = useState("all");
   const [loading, setLoading] = useState(true);
@@ -52,8 +54,9 @@ export default function ClientPayments({ express = false }) {
   const loadCustomers = () => Promise.all([
     api.get("/customers"),
     api.get("/invoices", express ? { express: true } : undefined),
+    express ? Promise.resolve([]) : api.get("/invoices", { express: true }),
   ])
-    .then(([customerData, invoiceData]) => {
+    .then(([customerData, invoiceData, expressInvoiceData]) => {
       const customerIds = new Set(customerData.map((customer) => customer.id));
       const deletedCustomers = new Map();
       invoiceData.forEach((invoice) => {
@@ -69,6 +72,7 @@ export default function ClientPayments({ express = false }) {
       });
       setCustomers([...customerData, ...deletedCustomers.values()]);
       setInvoices(invoiceData);
+      setExpressInvoices(expressInvoiceData);
     })
     .catch((error) => toast.error(apiError(error)))
     .finally(() => setLoading(false));
@@ -426,6 +430,16 @@ export default function ClientPayments({ express = false }) {
                 <p className="text-xs text-slate-400">Payments Received</p>
                 <p className="font-mono font-bold text-emerald-700">{fmtMoney(profile.summary.payments_received)}</p>
               </div>
+              {!express && <div className="rounded-lg bg-amber-50 p-3" data-testid="client-combined-balance">
+                <p className="text-xs text-slate-500">Total Balance (Standard + Express Website)</p>
+                <p className="font-mono font-bold text-amber-800">
+                  {fmtMoney(calculateCustomerCombinedBalanceCents(
+                    profile.customer,
+                    invoices,
+                    expressInvoices,
+                  ) / 100)}
+                </p>
+              </div>}
             </div>
 
             {(express ? profile.customer.other_balance_express : !profile.customer.other_balance_express) && (
