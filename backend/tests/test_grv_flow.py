@@ -26,6 +26,8 @@ def _matches(document, query):
                 return False
             if "$lt" in expected and (actual is None or actual >= expected["$lt"]):
                 return False
+            if "$gte" in expected and (actual is None or actual < expected["$gte"]):
+                return False
             if "$regex" in expected:
                 options = re.IGNORECASE if "i" in expected.get("$options", "") else 0
                 if actual is None or not re.search(expected["$regex"], str(actual), options):
@@ -285,6 +287,376 @@ def test_grv_preserves_container_price_basis_for_accepted_value(monkeypatch):
         assert line["total_value"] == 2000
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "user",
+    [
+        {
+            "id": "company-owner",
+            "email": "company-owner@example.test",
+            "role": "user",
+            "company_roles": {"test-company": "owner"},
+            "_active_company_id": "test-company",
+        },
+        {
+            "id": "other-owner",
+            "email": "other-owner@example.test",
+            "role": "owner",
+            "_active_company_id": "test-company",
+        },
+    ],
+)
+def test_only_global_owner_can_edit_a_grv(monkeypatch, user):
+    monkeypatch.setenv("ADMIN_EMAIL", "primary@example.test")
+    fake_db = FakeDatabase()
+    fake_db.grvs.documents = [{
+        "id": "grv-edit-auth",
+        "status": "draft",
+        "supplier_name": "Foam Supplier",
+        "purchase_order_id": "po-1",
+        "items": [],
+    }]
+    _install_fake_grv_dependencies(monkeypatch, fake_db)
+    body = server.GRVIn(
+        purchase_order_id="po-1",
+        received_date="2026-10-29",
+        notes="Unauthorized edit",
+    )
+
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(server.edit_grv("grv-edit-auth", body, user))
+
+    assert error.value.status_code == 403
+    assert fake_db.grvs.documents[0].get("notes") != "Unauthorized edit"
+
+
+@pytest.mark.parametrize("status", ["draft", "pending_inspection", "cancelled"])
+def test_global_owner_can_edit_unconfirmed_or_reversed_grvs_without_changing_status(
+    monkeypatch, status,
+):
+    monkeypatch.setenv("ADMIN_EMAIL", "primary@example.test")
+    fake_db = FakeDatabase()
+    fake_db.grvs.documents = [{
+        "id": "grv-editable",
+        "grv_number": "GRV-EDITABLE",
+        "status": status,
+        "supplier_name": "Foam Supplier",
+        "purchase_order_id": "po-1",
+        "items": [],
+        "audit": [{"action": "created", "by": "receiver@example.test"}],
+    }]
+    _install_fake_grv_dependencies(monkeypatch, fake_db)
+    owner = {
+        "id": "global-owner",
+        "email": "primary@example.test",
+        "role": "owner",
+        "_active_company_id": "test-company",
+    }
+    body = server.GRVIn(
+        purchase_order_id="po-1",
+        received_date="2026-10-29",
+        notes="Corrected delivery note",
+        items=[server.GRVLineIn(
+            stock_id="stock-1",
+            purchase_order_item_index=0,
+            actual_received_quantity=2,
+            accepted_quantity=2,
+        )],
+    )
+
+    updated = asyncio.run(server.edit_grv("grv-editable", body, owner))
+
+    assert updated["status"] == status
+    assert updated["notes"] == "Corrected delivery note"
+    assert updated["items"][0]["actual_received_quantity"] == 2
+    assert updated["audit"][-1]["action"] == "edited"
+
+
+def test_global_owner_edits_confirmed_grv_by_adjusting_stock_and_purchase_order(monkeypatch):
+    monkeypatch.setenv("ADMIN_EMAIL", "primary@example.test")
+    fake_db = FakeDatabase()
+    fake_db.purchase_orders.documents[0]["items"][0]["quantity"] = 2
+    fake_db.purchase_orders.documents[0]["items"][0]["received_quantity"] = 2
+    fake_db.purchase_orders.documents[0]["items"].append({
+        "stock_id": "stock-2", "product": "Foam", "size": "20x20",
+        "quantity": 20, "received_quantity": 0, "unit_price": 20,
+    })
+    fake_db.stock.documents.append({
+        "id": "stock-2", "product": "Foam", "size": "20x20", "opening": 0,
+    })
+    fake_db.stock_movements.documents = [{
+        "id": "grv-receipt-stock-1",
+        "stock_id": "stock-1",
+        "product": "Simple",
+        "size": "910x100",
+        "type": "purchase",
+        "direction": 1,
+        "quantity": 2,
+        "grv_id": "grv-confirmed",
+        "grv_number": "GRV-CONFIRMED",
+        "batch_id": "grv:grv-confirmed:stock-1",
+        "unit_cost": 10,
+        "historical_cost_status": "verified",
+        "created_at": "2026-10-29T00:00:00+00:00",
+    }]
+    fake_db.grvs.documents = [{
+        "id": "grv-confirmed",
+        "grv_number": "GRV-CONFIRMED",
+        "status": "completed",
+        "purpose": "selling",
+        "purchase_order_id": "po-1",
+        "supplier_name": "Foam Supplier",
+        "items": [{
+            "stock_id": "stock-1",
+            "product": "Simple",
+            "size": "910x100",
+            "purchase_order_item_index": 0,
+            "actual_received_quantity": 2,
+            "accepted_quantity": 2,
+            "unit_cost": 10,
+            "total_value": 20,
+        }],
+        "movement_ids": ["grv-receipt-stock-1"],
+        "audit": [{"action": "confirmed", "by": "primary@example.test"}],
+    }]
+    _install_fake_grv_dependencies(monkeypatch, fake_db)
+    monkeypatch.setattr(server, "new_id", lambda: "grv-edit-operation")
+    owner = {
+        "id": "global-owner",
+        "email": "primary@example.test",
+        "role": "owner",
+        "_active_company_id": "test-company",
+    }
+    original_items = deepcopy(fake_db.grvs.documents[0]["items"])
+    original_movement_ids = deepcopy(fake_db.grvs.documents[0]["movement_ids"])
+    body = server.GRVIn(
+        purchase_order_id="po-1",
+        supplier_name="Foam Supplier",
+        received_date="2026-10-29",
+        items=[
+            server.GRVLineIn(
+                stock_id="stock-1",
+                purchase_order_item_index=0,
+                actual_received_quantity=1,
+                accepted_quantity=1,
+            ),
+            server.GRVLineIn(
+                stock_id="stock-2",
+                purchase_order_item_index=1,
+                actual_received_quantity=2,
+                accepted_quantity=2,
+            ),
+        ],
+    )
+
+    updated = asyncio.run(server.edit_grv("grv-confirmed", body, owner))
+
+    assert updated["status"] == "partially_received"
+    assert updated["items"][0]["accepted_quantity"] == 1
+    assert updated["items"][1]["accepted_quantity"] == 2
+    po = fake_db.purchase_orders.documents[0]
+    assert po["items"][0]["received_quantity"] == 1
+    assert po["items"][1]["received_quantity"] == 2
+    adjustments = [
+        movement for movement in fake_db.stock_movements.documents
+        if movement.get("type") == "adjustment"
+    ]
+    assert {(item["stock_id"], item["direction"], item["quantity"]) for item in adjustments} == {
+        ("stock-1", -1, 1),
+        ("stock-2", 1, 2),
+    }
+    added_stock_movement = next(item for item in adjustments if item["stock_id"] == "stock-2")
+    assert added_stock_movement["unit_cost"] == 20
+    assert added_stock_movement["total_value"] == 40
+    assert added_stock_movement["batch_allocations"][0]["unit_cost"] == 20
+
+    fake_db.grvs.documents[0].update({
+        "status": "editing",
+        "edit_operation_id": "grv-edit-operation",
+        "edit_original_status": "completed",
+        "edit_original_items": original_items,
+        "edit_original_movement_ids": original_movement_ids,
+        "edit_pending_payload": body.model_dump(mode="json"),
+    })
+    resumed = asyncio.run(server.edit_grv("grv-confirmed", body, owner))
+    assert resumed["status"] == "partially_received"
+    assert len([
+        movement for movement in fake_db.stock_movements.documents
+        if movement.get("type") == "adjustment"
+    ]) == 2
+    assert fake_db.purchase_orders.documents[0]["items"][0]["received_quantity"] == 1
+
+    second_body = server.GRVIn(**{**body.model_dump(), "notes": "Second edit"})
+    updated_again = asyncio.run(server.edit_grv("grv-confirmed", second_body, owner))
+    assert updated_again["notes"] == "Second edit"
+    assert len([
+        movement for movement in fake_db.stock_movements.documents
+        if movement.get("type") == "adjustment"
+    ]) == 2
+    assert fake_db.purchase_orders.documents[0]["items"][0]["received_quantity"] == 1
+    assert fake_db.purchase_orders.documents[0]["items"][1]["received_quantity"] == 2
+
+
+def test_confirmed_grv_cannot_remove_stock_already_consumed(monkeypatch):
+    monkeypatch.setenv("ADMIN_EMAIL", "primary@example.test")
+    fake_db = FakeDatabase()
+    fake_db.purchase_orders.documents[0]["items"][0]["quantity"] = 2
+    fake_db.purchase_orders.documents[0]["items"][0]["received_quantity"] = 2
+    fake_db.stock_movements.documents = [
+        {
+            "id": "grv-receipt",
+            "stock_id": "stock-1",
+            "product": "Simple",
+            "size": "910x100",
+            "type": "purchase",
+            "direction": 1,
+            "quantity": 2,
+            "grv_id": "grv-consumed",
+            "grv_number": "GRV-CONSUMED",
+            "batch_id": "grv:grv-consumed:stock-1",
+            "unit_cost": 10,
+            "historical_cost_status": "verified",
+            "created_at": "2026-10-29T00:00:00+00:00",
+        },
+        {
+            "id": "consumed",
+            "stock_id": "stock-1",
+            "product": "Simple",
+            "size": "910x100",
+            "type": "invoice",
+            "direction": -1,
+            "quantity": 2,
+            "batch_allocations": [{
+                "batch_id": "grv:grv-consumed:stock-1",
+                "quantity": 2,
+                "grv_id": "grv-consumed",
+            }],
+            "created_at": "2026-10-30T00:00:00+00:00",
+        },
+    ]
+    fake_db.grvs.documents = [{
+        "id": "grv-consumed",
+        "grv_number": "GRV-CONSUMED",
+        "status": "completed",
+        "purpose": "selling",
+        "purchase_order_id": "po-1",
+        "supplier_name": "Foam Supplier",
+        "items": [{
+            "stock_id": "stock-1",
+            "product": "Simple",
+            "size": "910x100",
+            "purchase_order_item_index": 0,
+            "actual_received_quantity": 2,
+            "accepted_quantity": 2,
+            "unit_cost": 10,
+            "total_value": 20,
+        }],
+    }]
+    _install_fake_grv_dependencies(monkeypatch, fake_db)
+    owner = {
+        "id": "global-owner",
+        "email": "primary@example.test",
+        "role": "owner",
+        "_active_company_id": "test-company",
+    }
+    body = server.GRVIn(
+        purchase_order_id="po-1",
+        supplier_name="Foam Supplier",
+        received_date="2026-10-29",
+        items=[server.GRVLineIn(
+            stock_id="stock-1",
+            purchase_order_item_index=0,
+            actual_received_quantity=1,
+            accepted_quantity=1,
+        )],
+    )
+
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(server.edit_grv("grv-consumed", body, owner))
+
+    assert error.value.status_code == 409
+    assert fake_db.grvs.documents[0]["status"] == "completed"
+    assert fake_db.purchase_orders.documents[0]["items"][0]["received_quantity"] == 2
+
+
+def test_confirmed_raw_material_grv_edit_applies_inventory_difference(monkeypatch):
+    monkeypatch.setenv("ADMIN_EMAIL", "primary@example.test")
+    fake_db = FakeDatabase()
+    fake_db.company_inventory.documents = [{
+        "id": "inventory-glue",
+        "name": "Glue",
+        "category": "Glue",
+        "size": "1",
+        "unit": "kg",
+        "loose_units": 5,
+    }]
+    line = {
+        "product": "Glue",
+        "size": "1",
+        "category": "Glue",
+        "unit": "kg",
+        "container_type": "Barrel",
+        "actual_received_quantity": 5,
+        "accepted_quantity": 5,
+        "rejected_quantity": 0,
+        "damaged_quantity": 0,
+        "unit_cost": 2,
+    }
+    key = server._raw_key(line)
+    fake_db.raw_material_movements.documents = [{
+        "id": "raw-receipt",
+        "dedupe_key": f"grv-raw:in:grv-raw-edit:{key}",
+        "grv_id": "grv-raw-edit",
+        "collection": "company_inventory",
+        "target_id": "inventory-glue",
+        "quantity": 5,
+        "direction": 1,
+        "product": "Glue",
+    }]
+    fake_db.grvs.documents = [{
+        "id": "grv-raw-edit",
+        "grv_number": "GRV-RAW-EDIT",
+        "status": "completed",
+        "purpose": "raw_material",
+        "is_chemical": False,
+        "supplier_name": "Foam Supplier",
+        "items": [line],
+        "audit": [{"action": "confirmed", "by": "primary@example.test"}],
+    }]
+    _install_fake_grv_dependencies(monkeypatch, fake_db)
+    owner = {
+        "id": "global-owner",
+        "email": "primary@example.test",
+        "role": "owner",
+        "_active_company_id": "test-company",
+    }
+    body = server.GRVIn(
+        supplier_name="Foam Supplier",
+        received_date="2026-10-29",
+        purpose="raw_material",
+        items=[server.GRVLineIn(
+            product="Glue",
+            size="1",
+            category="Glue",
+            unit="kg",
+            container_type="Barrel",
+            actual_received_quantity=3,
+            accepted_quantity=3,
+            unit_cost=2,
+        )],
+    )
+
+    updated = asyncio.run(server.edit_grv("grv-raw-edit", body, owner))
+
+    assert updated["items"][0]["accepted_quantity"] == 3
+    assert fake_db.company_inventory.documents[0]["loose_units"] == 3
+    correction = next(
+        movement for movement in fake_db.raw_material_movements.documents
+        if movement.get("dedupe_key", "").startswith("grv-raw-edit:")
+    )
+    assert correction["quantity"] == 2
+    assert correction["direction"] == -1
 
 
 def test_owner_can_recalculate_saved_grv_totals_without_touching_inventory_or_status(monkeypatch):

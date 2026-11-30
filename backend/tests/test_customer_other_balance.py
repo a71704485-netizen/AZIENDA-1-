@@ -223,11 +223,16 @@ def test_pay_other_balance_records_payment(monkeypatch):
     monkeypatch.setattr(server, "insert", insert)
     monkeypatch.setattr(server, "update_doc", update_doc)
     monkeypatch.setattr(server, "log_audit", noop)
-    body = server.OtherBalancePayIn(amount=30, method="EFT", receiving_on="Bank", express=True)
+    body = server.OtherBalancePayIn(
+        amount=30, method="EFT", receiving_on="Bank", express=True,
+        date="2026-11-27",
+    )
     result = asyncio.run(server.pay_other_balance("c1", body, user={"id": "u", "email": "a@b.c"}))
     assert result["other_balance"] == 70
     assert payments[0]["other_balance_payment"] and payments[0]["express"] and payments[0]["invoice_id"] is None
     assert payments[0]["method"] == "EFT"
+    assert payments[0]["date"] == "2026-11-27"
+    assert result["other_balance_payments"][-1]["date"] == "2026-11-27"
 
 
 def test_advance_payment_is_saved_as_customer_credit(monkeypatch):

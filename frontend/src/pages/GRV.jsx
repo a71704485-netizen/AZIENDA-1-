@@ -26,6 +26,10 @@ const DELETABLE_GRV_STATUSES = new Set([
   "completed", "partially_received", "discrepancy", "reversing",
 ]);
 const CORRECTABLE_GRV_STATUSES = new Set(["completed", "partially_received", "discrepancy"]);
+const EDITABLE_GRV_STATUSES = new Set([
+  "draft", "pending_inspection", "cancelled",
+  "completed", "partially_received", "discrepancy", "editing",
+]);
 const STATUS_STYLE = {
   draft: "bg-slate-100 text-slate-600 border-slate-200",
   pending_inspection: "bg-blue-50 text-blue-700 border-blue-200",
@@ -35,6 +39,7 @@ const STATUS_STYLE = {
   cancelled: "bg-slate-100 text-slate-500 border-slate-200",
   confirming: "bg-blue-50 text-blue-700 border-blue-200",
   reversing: "bg-orange-50 text-orange-700 border-orange-200",
+  editing: "bg-orange-50 text-orange-700 border-orange-200",
 };
 const statusLabel = (status) => ({
   pending_inspection: "Pending Inspection",
@@ -42,6 +47,7 @@ const statusLabel = (status) => ({
   discrepancy: "Discrepancy",
   confirming: "Confirming",
   reversing: "Reversing",
+  editing: "Edit in progress",
 }[status] || status?.replaceAll("_", " ") || "Unknown");
 const blankLine = () => ({
   stock_id: "", product_code: "", new_product: false, product: "", size: "",
@@ -276,6 +282,7 @@ export default function GRV() {
   const [saving, setSaving] = useState(false);
   const [workingId, setWorkingId] = useState("");
   const canDeleteGRVs = !!(user?.is_owner || user?.is_company_owner);
+  const canEditGRVs = !!(user?.is_owner && user?.is_primary_owner && !user?.is_worker);
 
   const refresh = useCallback(async () => {
     setRecords(null);
@@ -328,7 +335,9 @@ export default function GRV() {
     // Load each list independently so one failing request does not leave the suppliers empty.
     const load = (path, apply) => api.get(path).then(apply).catch((error) => toast.error(apiError(error)));
     load("/suppliers", (list) => setSuppliers(list || []));
-    load("/grvs/purchase-orders", (list) => setOrders(list || []));
+    api.get("/grvs/purchase-orders", { include_closed: true })
+      .then((list) => setOrders(list || []))
+      .catch((error) => toast.error(apiError(error)));
     load("/settings", (value) => setSettings(value || {}));
   }, [companyId]);
 
@@ -413,7 +422,7 @@ export default function GRV() {
   const chooseOrder = (orderId) => {
     if (!orderId) {
       setStockSearchByLine({});
-      setDraft((current) => ({ ...current, purchase_order_id: "", supplier_id: "", supplier_name: "", items: [blankLine()] }));
+      setDraft((current) => ({ ...current, purchase_order_id: "", supplier_id: "", supplier_name: "", edit_original_items: [], items: [blankLine()] }));
       return;
     }
     const order = orders.find((item) => item.id === orderId);
@@ -438,9 +447,54 @@ export default function GRV() {
       purchase_order_id: orderId,
       supplier_id: order.supplier_id || "",
       supplier_name: order.supplier_name || "",
+      edit_original_items: [],
       items: lines,
     }));
     setStockSearchByLine({});
+  };
+
+  const purchaseOrderLinesToAdd = () => {
+    if (!draft?.purchase_order_id) return [];
+    const order = orders.find((item) => item.id === draft.purchase_order_id);
+    if (!order) return [];
+    const existingIndexes = new Set(draft.items
+      .map((line) => line.purchase_order_item_index)
+      .filter((index) => index != null));
+    const originalItems = draft.edit_original_items || draft.items;
+    return order.items
+      .map((item, index) => {
+        const previouslyReceivedHere = originalItems
+          .filter((line) => line.purchase_order_item_index === index)
+          .reduce((sum, line) => sum + Number(line.actual_received_quantity || 0), 0);
+        const remainingForGRV = Number(item.quantity || 0)
+          - Number(item.received_quantity || 0)
+          + previouslyReceivedHere;
+        return { item, index, remainingForGRV };
+      })
+      .filter(({ index, remainingForGRV }) => (
+        !existingIndexes.has(index) && remainingForGRV > 0
+      ));
+  };
+
+  const addPurchaseOrderLine = (index) => {
+    const order = orders.find((item) => item.id === draft?.purchase_order_id);
+    const item = order?.items[index];
+    if (!item) return;
+    setDraft((current) => ({
+      ...current,
+      items: [...current.items, {
+        ...blankLine(),
+        stock_id: item.stock_id,
+        product_code: item.stock_id,
+        product: item.product,
+        size: item.size || "",
+        purchase_order_item_index: index,
+        ordered_quantity: Number(item.quantity || 0),
+        previously_received_quantity: Number(item.received_quantity || 0),
+        remaining_quantity: Number(item.remaining_quantity || 0),
+        unit_cost: Number(item.unit_price || 0),
+      }],
+    }));
   };
 
   const chooseStock = (index, stockId) => {
@@ -711,7 +765,7 @@ export default function GRV() {
       };
       if (draft.id) {
         await api.put(`/grvs/${draft.id}`, payload);
-        toast.success("GRV draft updated");
+        toast.success("GRV updated");
       } else {
         await api.post("/grvs", payload);
         toast.success("GRV draft created");
@@ -982,7 +1036,7 @@ export default function GRV() {
                       <div className="flex flex-wrap items-center justify-end gap-1.5">
                         <button type="button" onClick={() => setViewTarget(grv)} className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2 text-xs font-medium text-slate-700 hover:border-slate-300 hover:bg-slate-50" title="View GRV" aria-label={`View ${grv.grv_number}`} data-testid={`grv-view-${grv.id}`}><Eye size={14} /> View</button>
                         <button type="button" onClick={() => exportPdf(grv)} className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:bg-slate-50" title="Download GRV PDF" aria-label={`Download PDF ${grv.grv_number}`} data-testid={`grv-pdf-${grv.id}`}><Download size={15} /></button>
-                        {grv.status === "draft" && <button type="button" onClick={() => { setScanReceivingMode(false); setStockSearchByLine({}); setDraft({ ...grv, received_by: user?.is_worker ? (user.name || user.username || user.email || "") : grv.received_by || "" }); }} className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:bg-slate-50" title="Edit draft" aria-label={`Edit ${grv.grv_number}`} data-testid={`grv-edit-${grv.id}`}><Pencil size={15} /></button>}
+                        {canEditGRVs && EDITABLE_GRV_STATUSES.has(grv.status) && <button type="button" onClick={() => { setScanReceivingMode(false); setStockSearchByLine({}); setDraft({ ...grv, ...(grv.edit_pending_payload || {}), edit_original_items: grv.edit_original_items || grv.items, received_by: grv.edit_pending_payload?.received_by || grv.received_by || "" }); }} className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:bg-slate-50" title={grv.status === "editing" ? "Resume GRV edit" : "Edit GRV"} aria-label={`${grv.status === "editing" ? "Resume editing" : "Edit"} ${grv.grv_number}`} data-testid={`grv-edit-${grv.id}`}><Pencil size={15} /></button>}
                         {grv.status === "draft" && <button type="button" onClick={() => act(grv, "inspect")} disabled={busy} className="inline-flex h-8 items-center rounded-md border border-blue-200 bg-blue-50 px-2 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50" data-testid={`grv-inspect-${grv.id}`}>Inspect</button>}
                         {["draft", "pending_inspection", "confirming"].includes(grv.status) && <button type="button" onClick={() => act(grv, "confirm", `Confirm ${grv.grv_number}? Accepted quantities will be posted to Stock once.`)} disabled={busy} className="inline-flex h-8 items-center rounded-md border border-emerald-200 bg-emerald-50 px-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 disabled:opacity-50" data-testid={`grv-confirm-${grv.id}`}>{busy ? "Working..." : grv.status === "confirming" ? "Retry confirm" : "Confirm"}</button>}
                         {["draft", "pending_inspection"].includes(grv.status) && <button type="button" onClick={() => act(grv, "cancel")} disabled={busy} className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-500 hover:border-red-200 hover:bg-red-50 hover:text-red-700 disabled:opacity-50" title="Cancel draft" aria-label={`Cancel ${grv.grv_number}`} data-testid={`grv-cancel-${grv.id}`}><Ban size={15} /></button>}
@@ -1056,13 +1110,16 @@ export default function GRV() {
 
       <Modal open={!!draft} onClose={() => !saving && setDraft(null)} title={draft?.id ? `Edit ${draft.grv_number}` : scanReceivingMode ? "Receive stock by scanning" : "Create Goods Received Voucher"} wide>
         {draft && <form onSubmit={saveDraft} className="space-y-4 p-1">
+          {draft.status === "editing" && <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800" role="status">
+            This edit was interrupted. Reloaded values are saved for resuming; save without changing them to finish the edit.
+          </p>}
           {scanReceivingMode && <p className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-800">
             Scan a product to match its exact stock size, then enter the received quantity and optional unit cost. Save the GRV, then confirm it to post accepted quantities to stock.
           </p>}
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {!scanReceivingMode && <Select label="Purchase order (optional)" value={draft.purchase_order_id} onChange={(event) => chooseOrder(event.target.value)} data-testid="grv-po-select">
+            {!scanReceivingMode && <Select label="Purchase order (optional)" value={draft.purchase_order_id} disabled={["completed", "partially_received", "discrepancy", "editing"].includes(draft.status)} onChange={(event) => chooseOrder(event.target.value)} data-testid="grv-po-select">
               <option value="">Standalone GRV</option>
-              {orders.map((order) => <option key={order.id} value={order.id}>{order.reference} · {order.supplier_name}</option>)}
+              {orders.filter((order) => ["ordered", "partially_received"].includes(order.status) || order.id === draft.purchase_order_id).map((order) => <option key={order.id} value={order.id}>{order.reference} · {order.supplier_name}</option>)}
             </Select>}
             {!scanReceivingMode && draft.purchase_order_id
               ? <Input label="Supplier" value={draft.supplier_name} readOnly data-testid="grv-supplier-name" />
@@ -1117,7 +1174,7 @@ export default function GRV() {
                     <th className="p-2 text-right">Unit Price</th>
                     {draft.purpose !== "raw_material" && salePriceFields.map(([key, label]) => <th key={key} className="p-2 text-right">{label}</th>)}
                     <th className="p-2 text-right">Total value</th>
-                    {!draft.purchase_order_id && <th className="p-2"> </th>}</>}
+                    <th className="p-2"> </th></>}
               </tr></thead>
               <tbody>{draft.items.map((line, index) => (
                 <tr key={`${line.stock_id}-${index}`} className="border-t border-border/70">
@@ -1290,13 +1347,31 @@ export default function GRV() {
                       </span>}
                       {fmtMoney(lineValue(line))}
                     </td>
-                    {!draft.purchase_order_id && <td className="p-2"><button type="button" onClick={() => removeLine(index)} className="text-xs text-red-700 hover:underline">Remove</button></td>}
+                    <td className="p-2"><button type="button" onClick={() => removeLine(index)} className="text-xs text-red-700 hover:underline">Remove</button></td>
                   </>}
                 </tr>
               ))}</tbody>
             </table>
           </div>
-          {!draft.purchase_order_id && <Btn type="button" variant="outline" onClick={() => setDraft({ ...draft, items: [...draft.items, blankLine()] })}><Plus size={14} /> Add product line</Btn>}
+          {!draft.purchase_order_id
+            ? <Btn type="button" variant="outline" onClick={() => setDraft({ ...draft, items: [...draft.items, blankLine()] })}><Plus size={14} /> Add product line</Btn>
+            : purchaseOrderLinesToAdd().length > 0 && <select
+              aria-label="Add purchase-order line"
+              defaultValue=""
+              onChange={(event) => {
+                if (event.target.value !== "") addPurchaseOrderLine(Number(event.target.value));
+                event.target.value = "";
+              }}
+              className="rounded-md border border-border bg-white px-3 py-2 text-sm font-medium text-slate-700"
+              data-testid="grv-add-po-line"
+            >
+              <option value="">Add purchase-order line</option>
+              {purchaseOrderLinesToAdd().map(({ item, index, remainingForGRV }) => (
+                <option key={index} value={index}>
+                  {item.product} {item.size || ""} · up to {remainingForGRV}
+                </option>
+              ))}
+            </select>}
           {(() => {
             const totals = grvTotals(draft.items, draft.vat_rate, draft.freight_cost);
             return <div className="ml-auto max-w-sm space-y-1 rounded-md border border-border bg-slate-50 p-3 text-sm" data-testid="grv-total-preview">

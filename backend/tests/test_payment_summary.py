@@ -86,3 +86,45 @@ def test_payment_summary_rejects_invalid_date():
         asyncio.run(server.get_payments_summary("2026-02-30", user={}))
 
     assert error.value.status_code == 422
+
+
+def test_daily_report_uses_payment_date_not_record_creation_date(monkeypatch):
+    payments = [
+        {
+            "id": "backdated-payment",
+            "date": "2026-11-27",
+            "created_at": "2026-11-30T10:00:00+00:00",
+        },
+        {
+            "id": "today-payment",
+            "date": "2026-11-30",
+            "created_at": "2026-11-30T11:00:00+00:00",
+        },
+    ]
+
+    class Cursor:
+        def sort(self, field, direction):
+            assert field == "created_at"
+            assert direction == 1
+            return self
+
+        async def to_list(self, length):
+            return payments
+
+    class PaymentCollection:
+        def find(self, query, projection=None):
+            return Cursor()
+
+    class DB:
+        payments = PaymentCollection()
+
+        def __getitem__(self, collection):
+            assert collection == "payments"
+            return self.payments
+
+    monkeypatch.setattr(server, "db", DB())
+    result = asyncio.run(server.daily_report_records(
+        "payments", "2026-11-27", sort_field="created_at",
+    ))
+
+    assert [payment["id"] for payment in result] == ["backdated-payment"]

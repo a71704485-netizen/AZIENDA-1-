@@ -9,6 +9,7 @@ from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Respons
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 import json, re
+from copy import deepcopy
 import shutil
 import calendar
 from starlette.middleware.cors import CORSMiddleware
@@ -5248,7 +5249,7 @@ async def pay_other_balance(cid: str, body: OtherBalancePayIn, user=Depends(get_
     remaining = float(current - amount)
     history = list(customer.get("other_balance_payments") or [])
     history.append({
-        "amount": float(amount), "note": body.note or "", "date": now_iso(),
+        "amount": float(amount), "note": body.note or "", "date": body.date,
         "by": user.get("id"), "balance_after": remaining,
     })
     pay_rec = await insert("payments", {
@@ -15094,7 +15095,6 @@ class GRVLineIn(BaseModel):
     container_type: Optional[str] = ""
     container_count: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
     container_capacity: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
-    total_quantity: Optional[float] = None
     price_basis: Optional[Literal["per_unit", "per_container"]] = None
 
     @field_validator("sale_price_zone_1", "sale_price_zone_2")
@@ -15512,7 +15512,10 @@ async def get_purchase_orders(user=Depends(get_current_user)):
     return await listall("purchase_orders", sort=("created_at", -1))
 
 @api.get("/grvs/purchase-orders")
-async def get_grv_purchase_orders(user=Depends(get_current_user)):
+async def get_grv_purchase_orders(
+    include_closed: bool = False,
+    user=Depends(get_current_user),
+):
     orders = await listall("purchase_orders", sort=("created_at", -1))
     return [{
         **order,
@@ -15525,7 +15528,7 @@ async def get_grv_purchase_orders(user=Depends(get_current_user)):
             }
             for item in order.get("items", [])
         ],
-    } for order in orders if order.get("status") in ("ordered", "partially_received")]
+    } for order in orders if include_closed or order.get("status") in ("ordered", "partially_received")]
 
 def _raw_goes_to_chemicals(is_chemical):
     company = active_company_id.get() or DEFAULT_COMPANY_ID
@@ -15648,8 +15651,8 @@ def _raw_grv_items(
                 "unit_cost": data.get("unit_cost", 0),
                 "container_count": data.get("container_count", data.get("accepted_quantity", 0)),
                 "container_capacity": data.get("container_capacity") or (size if to_chemicals else 0),
-                "unit": unit,
                 "price_basis": data.get("price_basis") or ("per_unit" if to_chemicals else "per_container"),
+                "unit": unit,
             })
         except (TypeError, ValueError) as error:
             raise HTTPException(400, str(error))
@@ -16060,7 +16063,7 @@ async def _grv_items_from_request(
         })
     return result
 
-async def _materialize_grv_new_products(grv, user):
+async def _materialize_grv_new_products(grv, user, *, expected_status="confirming"):
     items = [dict(line) for line in grv.get("items", [])]
     changed = False
     for index, line in enumerate(items):
@@ -16070,10 +16073,23 @@ async def _materialize_grv_new_products(grv, user):
         size = (line.get("size") or "").strip()
         if not product or (not size and not grv.get("source_buying_id")):
             raise HTTPException(400, "Enter a category/product name and size for every new product")
-        existing = await db.stock.find_one(
-            {"created_from_grv_id": grv["id"], "created_from_grv_line": index},
-            {"_id": 0},
-        )
+        existing = await db.stock.find_one({
+            "created_from_grv_id": grv["id"],
+            "created_from_grv_line": index,
+            "product": product,
+            "size": size,
+        }, {"_id": 0})
+        if not existing:
+            existing = await db.stock.find_one({
+                "created_from_grv_id": grv["id"],
+                "product": product,
+                "size": size,
+            }, {"_id": 0})
+            if existing:
+                await db.stock.update_one(
+                    {"id": existing["id"]},
+                    {"$set": {"created_from_grv_line": index}},
+                )
         if not existing:
             company_id = user.get("_active_company_id") or DEFAULT_COMPANY_ID
             duplicate = (
@@ -16106,12 +16122,13 @@ async def _materialize_grv_new_products(grv, user):
 
     if changed:
         saved = await db.grvs.update_one(
-            {"id": grv["id"], "status": "confirming"},
+            {"id": grv["id"], "status": expected_status},
             {"$set": {"items": items, "edited_by": user["email"]}},
         )
         if not saved.matched_count:
-            raise HTTPException(409, "GRV confirmation state changed; reload and retry")
+            raise HTTPException(409, "GRV state changed; reload and retry")
         grv["items"] = items
+    return items
     return items
 
 def _validate_grv_date(value):
@@ -16293,76 +16310,648 @@ async def create_grv(body: GRVIn, user=Depends(get_current_user)):
     })
     return created
 
+def _grv_actual_quantities_by_po_line(items):
+    quantities = {}
+    for line in items:
+        index = line.get("purchase_order_item_index")
+        if index is None:
+            continue
+        quantities[index] = quantities.get(index, 0) + float(
+            line.get("actual_received_quantity", 0) or 0
+        )
+    return quantities
+
+
+async def _grv_stock_edit_movements(grv, old_items, new_items, user, edit_id, on_apply=None):
+    old_by_stock = {
+        row["stock_id"]: row for row in aggregate_accepted_stock_lines(old_items)
+    }
+    new_by_stock = {
+        row["stock_id"]: row for row in aggregate_accepted_stock_lines(new_items)
+    }
+    plan = []
+    movement_ids = []
+    for stock_id in sorted(set(old_by_stock) | set(new_by_stock)):
+        old = old_by_stock.get(stock_id, {})
+        new = new_by_stock.get(stock_id, {})
+        delta = round(float(new.get("quantity", 0)) - float(old.get("quantity", 0)), 4)
+        if not delta:
+            continue
+        stock = await db.stock.find_one({"id": stock_id}, {"_id": 0})
+        if not stock:
+            raise HTTPException(409, f"Stock item no longer exists: {new.get('product') or old.get('product', '')}")
+
+        dedupe_key = f"grv-edit:{grv['id']}:{edit_id}:{stock_id}:{'in' if delta > 0 else 'out'}"
+        existing = await db.stock_movements.find_one({"dedupe_key": dedupe_key}, {"_id": 0})
+        if existing:
+            if on_apply:
+                on_apply()
+            movement_ids.append(existing["id"])
+            continue
+
+        if delta > 0:
+            quantity = delta
+            unit_cost = float(new.get("unit_cost", 0) or 0)
+            allocations = [{
+                "batch_id": dedupe_key,
+                "quantity": quantity,
+                "unit_cost": unit_cost if unit_cost > 0 else None,
+                "cost_status": "verified" if unit_cost > 0 else "unavailable",
+                "source_type": "purchase",
+                "source_date": grv.get("received_date"),
+                "grv_id": grv["id"],
+            }]
+            direction = 1
+        else:
+            quantity = abs(delta)
+            await stock_current(stock)
+            movements = await listall("stock_movements", {"stock_id": stock_id})
+            available_batches = allocate_fifo_batches(
+                stock_id,
+                stock.get("opening", 0),
+                movements,
+                max(float(stock.get("current", 0)), 0),
+            )
+            owned_batches = []
+            for batch in available_batches:
+                belongs_to_grv = batch.get("grv_id") == grv["id"] or str(
+                    batch.get("batch_id", "")
+                ).startswith(f"grv:{grv['id']}:")
+                if belongs_to_grv and batch.get("quantity", 0) > 0:
+                    owned_batches.append(batch)
+            available = sum(float(batch["quantity"]) for batch in owned_batches)
+            if available + 1e-8 < quantity:
+                raise HTTPException(
+                    409,
+                    f"Cannot remove {quantity:g} {stock['product']} {stock.get('size', '')} "
+                    f"from this GRV: only {available:g} remain in stock",
+                )
+            remaining = quantity
+            allocations = []
+            for batch in owned_batches:
+                take = min(remaining, float(batch["quantity"]))
+                if take <= 0:
+                    continue
+                allocations.append({
+                    "batch_id": batch["batch_id"],
+                    "quantity": take,
+                    "unit_cost": batch.get("unit_cost"),
+                    "cost_status": batch.get("cost_status", "unavailable"),
+                    "source_type": batch.get("source_type") or "purchase",
+                    "source_date": batch.get("source_date"),
+                    "grv_id": grv["id"],
+                })
+                remaining -= take
+                if remaining <= 1e-8:
+                    break
+            direction = -1
+
+        plan.append({
+            "stock": stock,
+            "stock_id": stock_id,
+            "quantity": quantity,
+            "direction": direction,
+            "dedupe_key": dedupe_key,
+            "allocations": allocations,
+        })
+
+    if plan and on_apply:
+        on_apply()
+    for movement_plan in plan:
+        stock = movement_plan["stock"]
+        dedupe_key = movement_plan["dedupe_key"]
+        existing = await db.stock_movements.find_one({"dedupe_key": dedupe_key}, {"_id": 0})
+        if existing:
+            movement_ids.append(existing["id"])
+            continue
+        movement = await post_movement(
+            stock, "adjustment", movement_plan["quantity"], user,
+            reason=f"Edit of {grv.get('grv_number', 'GRV')}",
+            reference=grv.get("grv_number", ""),
+            dedupe_key=dedupe_key,
+            direction=movement_plan["direction"],
+            extra={"grv_id": grv["id"], "grv_number": grv.get("grv_number", ""),
+                   "warehouse": grv.get("warehouse", ""),
+                   "batch_allocations": movement_plan["allocations"]},
+        )
+        movement_ids.append(movement["id"])
+        await log_audit("stock_movement", movement["id"], "posted", user, after=movement)
+    return movement_ids
+
+
+async def _update_grv_stock_costs(grv, items, movement_ids, user, edit_id, on_apply=None):
+    costs_by_stock = {
+        row["stock_id"]: row for row in aggregate_accepted_stock_lines(items)
+    }
+    if not costs_by_stock:
+        return
+    movements = await listall("stock_movements", {
+        "$or": [
+            {"grv_id": grv["id"]},
+            {"id": {"$in": movement_ids}},
+        ],
+    })
+    for movement in movements:
+        stock_id = movement.get("stock_id")
+        if (
+            stock_id not in costs_by_stock
+            or mov_sign(movement) <= 0
+            or (
+                movement.get("grv_id") != grv["id"]
+                and movement.get("id") not in movement_ids
+            )
+        ):
+            continue
+        if movement.get("grv_edit_cost_operation_id") == edit_id:
+            if on_apply:
+                on_apply()
+            continue
+        cost = float(costs_by_stock[stock_id].get("unit_cost", 0) or 0)
+        allocations = movement.get("batch_allocations")
+        if isinstance(allocations, list):
+            allocations = [
+                {
+                    **allocation,
+                    **(
+                        {
+                            "unit_cost": cost if cost > 0 else None,
+                            "cost_status": "verified" if cost > 0 else "unavailable",
+                        }
+                        if allocation.get("grv_id") == grv["id"]
+                        or str(allocation.get("batch_id", "")).startswith(f"grv:{grv['id']}:")
+                        else {}
+                    ),
+                }
+                for allocation in allocations
+            ]
+        changes = {
+            "unit_cost": cost,
+            "total_value": r2(D(movement.get("quantity", 0)) * D(cost)),
+            "historical_cost_status": "verified" if cost > 0 else "unavailable",
+        }
+        if isinstance(allocations, list):
+            changes["batch_allocations"] = allocations
+        if all(movement.get(key) == value for key, value in changes.items()):
+            continue
+        if on_apply:
+            on_apply()
+        changes["grv_edit_cost_operation_id"] = edit_id
+        await db.stock_movements.update_one(
+            {"id": movement["id"]},
+            {"$set": changes},
+        )
+        updated = await db.stock_movements.find_one({"id": movement["id"]}, {"_id": 0})
+        await log_audit(
+            "stock_movement", movement["id"], "cost_adjusted_from_grv_edit",
+            user, before=movement, after=updated,
+        )
+
+
+async def _reconcile_raw_grv_edit(grv, old_items, new_items, user, edit_id, on_apply=None):
+    def grouped(items):
+        result = {}
+        for line in items:
+            quantity = float(line.get("accepted_quantity", 0) or 0)
+            if quantity <= 0:
+                continue
+            key = _raw_key(line)
+            if key not in result:
+                result[key] = {"line": line, "quantity": 0}
+            result[key]["quantity"] = round(result[key]["quantity"] + quantity, 4)
+        return result
+
+    old_groups = grouped(old_items)
+    new_groups = grouped(new_items)
+    plan = []
+    decreases_by_target = {}
+    for key in sorted(set(old_groups) | set(new_groups)):
+        old_entry = old_groups.get(key, {})
+        new_entry = new_groups.get(key, {})
+        delta = round(float(new_entry.get("quantity", 0)) - float(old_entry.get("quantity", 0)), 4)
+        if not delta:
+            continue
+        line = new_entry.get("line") or old_entry["line"]
+        movement_key = f"grv-raw-edit:{grv['id']}:{edit_id}:{key}"
+        if await db.raw_material_movements.find_one({"dedupe_key": movement_key}, {"_id": 0}):
+            if on_apply:
+                on_apply()
+            continue
+
+        original = await db.raw_material_movements.find_one(
+            {"dedupe_key": f"grv-raw:in:{grv['id']}:{key}"}, {"_id": 0},
+        )
+        if original:
+            collection = original["collection"]
+            target_id = original["target_id"]
+            target = await getattr(db, collection).find_one({"id": target_id}, {"_id": 0})
+            if not target:
+                raise HTTPException(409, f"Inventory item no longer exists: {line['product']}")
+        else:
+            collection, target = await _raw_inventory_target(
+                line, bool(grv.get("is_chemical")), create=False,
+            )
+            if not target and delta < 0:
+                raise HTTPException(409, f"Inventory item no longer exists: {line['product']}")
+            target_id = target["id"] if target else None
+
+        if collection == "chemical_inventory":
+            field = "count"
+        elif target and target.get("daily_remaining_quantity") is not None:
+            field = "daily_remaining_quantity"
+        else:
+            field = "loose_units"
+        amount = abs(delta)
+        current = float((target or {}).get(field, 0) or 0)
+        already_applied = movement_key in (target or {}).get("grv_edit_keys", [])
+        target_key = (collection, target_id, field)
+        if delta < 0 and not already_applied:
+            decreases_by_target[target_key] = decreases_by_target.get(target_key, 0) + amount
+        if (
+            delta < 0 and not already_applied
+            and current + 1e-8 < decreases_by_target[target_key]
+        ):
+            raise HTTPException(
+                409,
+                f"Cannot remove {decreases_by_target[target_key]:g} {line['product']} "
+                f"from inventory: only {current:g} remain",
+            )
+        plan.append({
+            "collection": collection,
+            "target_id": target_id,
+            "field": field,
+            "amount": amount,
+            "delta": delta,
+            "line": line,
+            "movement_key": movement_key,
+            "already_applied": already_applied,
+        })
+
+    if plan and on_apply:
+        on_apply()
+    for entry in plan:
+        collection = entry["collection"]
+        target_id = entry["target_id"]
+        field = entry["field"]
+        line = entry["line"]
+        if target_id is None:
+            collection, target = await _raw_inventory_target(
+                line, bool(grv.get("is_chemical")), create=True,
+            )
+            target_id = target["id"]
+            entry["collection"] = collection
+            entry["target_id"] = target_id
+        if not entry["already_applied"]:
+            updated = await getattr(db, collection).update_one(
+                {"id": target_id, "grv_edit_keys": {"$ne": entry["movement_key"]}, **(
+                    {field: {"$gte": entry["amount"]}} if entry["delta"] < 0 else {}
+                )},
+                {
+                    "$inc": {field: entry["delta"]},
+                    "$addToSet": {"grv_edit_keys": entry["movement_key"]},
+                },
+            )
+            if not updated.matched_count:
+                latest_target = await getattr(db, collection).find_one(
+                    {"id": target_id}, {"_id": 0},
+                )
+                if entry["movement_key"] not in (latest_target or {}).get("grv_edit_keys", []):
+                    raise HTTPException(
+                        409,
+                        f"Inventory item changed while editing {line['product']}; reload and retry",
+                    )
+        if not await db.raw_material_movements.find_one(
+            {"dedupe_key": entry["movement_key"]}, {"_id": 0},
+        ):
+            await insert("raw_material_movements", {
+                "dedupe_key": entry["movement_key"],
+                "grv_id": grv["id"],
+                "grv_number": grv.get("grv_number", ""),
+                "collection": collection,
+                "target_id": target_id,
+                "quantity": entry["amount"],
+                "direction": 1 if entry["delta"] > 0 else -1,
+                "product": line["product"],
+                "created_by": user["email"],
+            })
+
+
 @api.put("/grvs/{grv_id}")
 async def edit_grv(grv_id: str, body: GRVIn, user=Depends(get_current_user)):
+    require_global_owner(user)
     before = await db.grvs.find_one({"id": grv_id}, {"_id": 0})
     if not before:
         raise HTTPException(404, "GRV not found")
-    if before.get("status") != "draft":
-        raise HTTPException(409, "Only draft GRVs can be edited; confirmed GRVs require a traceable reversal")
+    resuming = before.get("status") == "editing"
+    if resuming:
+        original_status = before.get("edit_original_status")
+        pending_payload = before.get("edit_pending_payload")
+        if (
+            original_status not in {"completed", "partially_received", "discrepancy"}
+            or not pending_payload
+            or not before.get("edit_operation_id")
+        ):
+            raise HTTPException(409, "This GRV has an incomplete edit that cannot be resumed")
+        if body.model_dump(mode="json") != pending_payload:
+            raise HTTPException(409, "Reload this GRV to resume its saved edit")
+        body = GRVIn(**pending_payload)
+        before = {
+            **before,
+            "status": original_status,
+            "items": before.get("edit_original_items", []),
+            "movement_ids": before.get("edit_original_movement_ids", []),
+        }
+    status = before.get("status")
+    confirmed = status in {"completed", "partially_received", "discrepancy"}
+    editable_statuses = {
+        "draft", "pending_inspection", "cancelled",
+        "completed", "partially_received", "discrepancy",
+    }
+    if status not in editable_statuses:
+        raise HTTPException(409, "This GRV cannot be edited while its current operation is in progress")
     _validate_grv_date(body.received_date)
     purchase_order_id = (body.purchase_order_id or "").strip()
-    purchase_order = await db.purchase_orders.find_one({"id": purchase_order_id}, {"_id": 0}) if purchase_order_id else None
-    if purchase_order_id and not purchase_order:
-        raise HTTPException(404, "Purchase order not found in the active company")
-    supplier_id = purchase_order.get("supplier_id", "") if purchase_order else (body.supplier_id or "").strip()
-    supplier_name = purchase_order.get("supplier_name", "") if purchase_order else (body.supplier_name or "").strip()
-    if not purchase_order and supplier_id:
-        supplier = await db.suppliers.find_one({"id": supplier_id}, {"_id": 0})
-        if not supplier:
-            raise HTTPException(400, "Supplier not found in the active company")
-        supplier_name = supplier["name"]
-    if not supplier_name:
-        raise HTTPException(400, "Select a supplier")
     purpose = _grv_purpose(body)
-    if purpose == "raw_material":
-        if purchase_order:
-            raise HTTPException(400, "Raw-material GRVs cannot be linked to a purchase order")
-        items = _raw_grv_items(body.items, body.is_chemical)
-    else:
-        items = await _grv_items_from_request(body.items, purchase_order)
-    audit = before.get("audit", []) + [{"action": "edited", "by": user["email"], "at": now_iso()}]
-    updates = {
-        "supplier_id": supplier_id,
-        "supplier_name": supplier_name,
-        "purchase_order_id": purchase_order_id,
-        "purchase_order_reference": purchase_order.get("reference", "") if purchase_order else "",
-        "delivery_note_number": (body.delivery_note_number or "").strip(),
-        "received_date": body.received_date,
-        "received_by": (
-            worker_display_name(user)
-            if user.get("is_worker")
-            else (body.received_by or user.get("name") or user["email"]).strip()
-        ),
-        "warehouse": (body.warehouse or "").strip(),
-        "notes": (body.notes or "").strip(),
-        "items": items,
-        "vat_rate": body.vat_rate,
-        "purpose": purpose,
-        "is_chemical": bool(body.is_chemical) if purpose == "raw_material" else False,
-        "source_intercompany_invoice_id": (
-            (body.source_intercompany_invoice_id or "").strip()
-            or before.get("source_intercompany_invoice_id", "")
-        ),
-        "source_intercompany_category": (
-            (body.source_intercompany_category or "").strip()
-            or before.get("source_intercompany_category", "")
-        ),
-        "freight_cost": body.freight_cost,
-        "edited_by": user["email"],
-        "audit": audit,
+    if confirmed and (
+        purchase_order_id != (before.get("purchase_order_id") or "")
+        or purpose != before.get("purpose", "selling")
+        or bool(body.is_chemical) != bool(before.get("is_chemical"))
+    ):
+        raise HTTPException(
+            409,
+            "A confirmed GRV cannot be moved to another purchase order or inventory type",
+        )
+
+    lock_stock_ids = {
+        line.get("stock_id") for line in before.get("items", [])
+        if line.get("stock_id")
     }
-    try:
-        updates.update(recalculate_grv_totals({**before, **updates}))
-    except (InvalidOperation, OverflowError, TypeError, ValueError) as error:
-        raise HTTPException(400, str(error)) from error
-    changed = await db.grvs.update_one(
-        {"id": grv_id, "status": "draft"},
-        {"$set": {**updates, "updated_at": now_iso()}},
+    lock_stock_ids.update(
+        line.stock_id for line in body.items or []
+        if line.stock_id
     )
-    if not changed.matched_count:
-        raise HTTPException(409, "Only draft GRVs can be edited; reload and try again")
-    updated = await db.grvs.find_one({"id": grv_id}, {"_id": 0})
+    edit_id = before.get("edit_operation_id") if resuming else new_id()
+    claimed = False
+    side_effects_applied = False
+    updated = None
+
+    def mark_side_effects_applied():
+        nonlocal side_effects_applied
+        side_effects_applied = True
+
+    try:
+        async with StockLock(lock_stock_ids), PurchaseOrderReceiptLock(
+            before.get("purchase_order_id") if confirmed else purchase_order_id,
+            grv_id,
+        ):
+            if confirmed:
+                if resuming:
+                    pending = await db.grvs.find_one({
+                        "id": grv_id,
+                        "status": "editing",
+                        "edit_operation_id": edit_id,
+                    }, {"_id": 0})
+                    if not pending:
+                        raise HTTPException(409, "GRV edit has already completed; reload the register")
+                else:
+                    claimed_result = await db.grvs.update_one(
+                        {"id": grv_id, "status": status},
+                        {"$set": {
+                            "status": "editing",
+                            "edit_operation_id": edit_id,
+                            "edit_original_status": status,
+                            "edit_original_items": before.get("items", []),
+                            "edit_original_movement_ids": before.get("movement_ids", []),
+                            "edit_pending_payload": body.model_dump(mode="json"),
+                        }},
+                    )
+                    if not claimed_result.matched_count:
+                        raise HTTPException(409, "GRV status changed while editing; reload and try again")
+                claimed = True
+
+            purchase_order = (
+                await db.purchase_orders.find_one({"id": purchase_order_id}, {"_id": 0})
+                if purchase_order_id else None
+            )
+            if purchase_order_id and not purchase_order:
+                raise HTTPException(404, "Purchase order not found in the active company")
+            supplier_id = purchase_order.get("supplier_id", "") if purchase_order else (body.supplier_id or "").strip()
+            supplier_name = purchase_order.get("supplier_name", "") if purchase_order else (body.supplier_name or "").strip()
+            if not purchase_order and supplier_id:
+                supplier = await db.suppliers.find_one({"id": supplier_id}, {"_id": 0})
+                if not supplier:
+                    raise HTTPException(400, "Supplier not found in the active company")
+                supplier_name = supplier["name"]
+            if not supplier_name:
+                raise HTTPException(400, "Select a supplier")
+
+            validation_order = deepcopy(purchase_order)
+            if confirmed and validation_order:
+                if purchase_order.get("last_grv_edit_id") == edit_id:
+                    old_actuals = {}
+                    for line in body.items or []:
+                        index = line.purchase_order_item_index
+                        if index is not None:
+                            old_actuals[index] = old_actuals.get(index, 0) + float(
+                                line.actual_received_quantity or 0
+                            )
+                else:
+                    old_actuals = _grv_actual_quantities_by_po_line(before.get("items", []))
+                for index, item in enumerate(validation_order.get("items", [])):
+                    item["received_quantity"] = max(
+                        0,
+                        float(item.get("received_quantity", 0) or 0)
+                        - old_actuals.get(index, 0),
+                    )
+
+            if purpose == "raw_material":
+                if purchase_order:
+                    raise HTTPException(400, "Raw-material GRVs cannot be linked to a purchase order")
+                items = _raw_grv_items(body.items, body.is_chemical)
+            else:
+                items = await _grv_items_from_request(body.items, validation_order)
+
+            price_updates = _grv_sale_price_updates(
+                items,
+                user,
+                require_new_product_prices=not bool(
+                    before.get("source_buying_id")
+                    or before.get("source_intercompany_invoice_id")
+                ),
+            ) if confirmed and purpose == "selling" else []
+            if price_updates:
+                if worker_restrictions_apply(user):
+                    raise HTTPException(403, "A company owner must edit GRVs that change the price list")
+                require_price_list_owner(user)
+
+            updates = {
+                "supplier_id": supplier_id,
+                "supplier_name": supplier_name,
+                "purchase_order_id": purchase_order_id,
+                "purchase_order_reference": purchase_order.get("reference", "") if purchase_order else "",
+                "delivery_note_number": (body.delivery_note_number or "").strip(),
+                "received_date": body.received_date,
+                "received_by": (
+                    worker_display_name(user)
+                    if user.get("is_worker")
+                    else (body.received_by or user.get("name") or user["email"]).strip()
+                ),
+                "warehouse": (body.warehouse or "").strip(),
+                "notes": (body.notes or "").strip(),
+                "items": items,
+                "vat_rate": body.vat_rate,
+                "purpose": purpose,
+                "is_chemical": bool(body.is_chemical) if purpose == "raw_material" else False,
+                "source_intercompany_invoice_id": (
+                    (body.source_intercompany_invoice_id or "").strip()
+                    or before.get("source_intercompany_invoice_id", "")
+                ),
+                "source_intercompany_category": (
+                    (body.source_intercompany_category or "").strip()
+                    or before.get("source_intercompany_category", "")
+                ),
+                "freight_cost": body.freight_cost,
+                "edited_by": user["email"],
+                "audit": before.get("audit", []) + [{
+                    "action": "edited",
+                    "by": user["email"],
+                    "at": now_iso(),
+                    **({"inventory_adjusted": True} if confirmed else {}),
+                }],
+            }
+            try:
+                updates.update(recalculate_grv_totals({**before, **updates}))
+            except (InvalidOperation, OverflowError, TypeError, ValueError) as error:
+                raise HTTPException(400, str(error)) from error
+
+            movement_ids = list(before.get("movement_ids", []))
+            po_items = None
+            po_complete = True
+            if confirmed:
+                if purchase_order:
+                    po_edit_already_applied = purchase_order.get("last_grv_edit_id") == edit_id
+                    po_items = deepcopy(purchase_order.get("items", []))
+                    if not po_edit_already_applied:
+                        old_actuals = _grv_actual_quantities_by_po_line(before.get("items", []))
+                        new_actuals = _grv_actual_quantities_by_po_line(items)
+                        for index in set(old_actuals) | set(new_actuals):
+                            if not 0 <= index < len(po_items):
+                                raise HTTPException(409, "GRV purchase-order line mapping is invalid")
+                            item = po_items[index]
+                            previous = float(item.get("received_quantity", 0) or 0)
+                            next_received = previous + new_actuals.get(index, 0) - old_actuals.get(index, 0)
+                            ordered = float(item.get("quantity", 0) or 0)
+                            if next_received < -1e-8 or next_received > ordered + 1e-8:
+                                raise HTTPException(409, "Edited quantities exceed the purchase-order receipt limits")
+                            item["received_quantity"] = max(0, next_received)
+                    po_complete = all(
+                        float(item.get("received_quantity", 0) or 0)
+                        + 1e-8 >= float(item.get("quantity", 0) or 0)
+                        for item in po_items
+                    )
+                    next_po_status = "received" if po_complete else (
+                        "partially_received"
+                        if any(float(item.get("received_quantity", 0) or 0) > 0 for item in po_items)
+                        else "ordered"
+                    )
+
+                if confirmed and purpose == "selling":
+                    materialized = await _materialize_grv_new_products(
+                        {**before, "items": items, "status": "editing"},
+                        user,
+                        expected_status="editing",
+                    )
+                    items = materialized
+                    updates["items"] = items
+
+                if purpose == "raw_material":
+                    await _reconcile_raw_grv_edit(
+                        before, before.get("items", []), items, user, edit_id,
+                        on_apply=mark_side_effects_applied,
+                    )
+                    side_effects_applied = True
+                else:
+                    added_movements = await _grv_stock_edit_movements(
+                        {
+                            **before,
+                            "received_date": updates["received_date"],
+                            "warehouse": updates["warehouse"],
+                        },
+                        before.get("items", []), items, user, edit_id,
+                        on_apply=mark_side_effects_applied,
+                    )
+                    movement_ids.extend(
+                        movement_id for movement_id in added_movements
+                        if movement_id not in movement_ids
+                    )
+                    side_effects_applied = bool(added_movements)
+                    await _update_grv_stock_costs(
+                        before, items, movement_ids, user, edit_id,
+                        on_apply=mark_side_effects_applied,
+                    )
+
+                if purchase_order:
+                    if purchase_order.get("last_grv_edit_id") != edit_id:
+                        saved_po = await db.purchase_orders.update_one(
+                            {
+                                "id": purchase_order["id"],
+                                "receiving_grv_id": grv_id,
+                                "last_grv_edit_id": {"$ne": edit_id},
+                            },
+                            {"$set": {
+                                "items": po_items,
+                                "status": next_po_status,
+                                "last_grv_edit_id": edit_id,
+                                **({"received_at": now_iso()} if po_complete else {}),
+                            }, **({
+                                "$unset": {"received_at": ""}
+                            } if not po_complete else {})},
+                        )
+                        if not saved_po.matched_count:
+                            latest_po = await db.purchase_orders.find_one(
+                                {"id": purchase_order["id"]}, {"_id": 0},
+                            )
+                            if latest_po.get("last_grv_edit_id") != edit_id:
+                                raise HTTPException(409, "Purchase-order receipt changed while editing; retry the edit")
+                    side_effects_applied = True
+
+                if price_updates:
+                    side_effects_applied = True
+                    await _apply_grv_sale_prices(price_updates, user, before)
+
+                updates["movement_ids"] = movement_ids
+                updates["status"] = grv_confirmation_status(items, po_complete)
+            else:
+                updates["status"] = status
+
+            changed = await db.grvs.update_one(
+                {"id": grv_id, "status": "editing" if confirmed else status},
+                {"$set": {**updates, "updated_at": now_iso()},
+                 "$unset": {
+                     "edit_operation_id": "",
+                     "edit_original_status": "",
+                     "edit_original_items": "",
+                     "edit_original_movement_ids": "",
+                     "edit_pending_payload": "",
+                 }},
+            )
+            if not changed.matched_count:
+                raise HTTPException(409, "GRV status changed while editing; reload and try again")
+            updated = await db.grvs.find_one({"id": grv_id}, {"_id": 0})
+    except Exception:
+        if claimed and not side_effects_applied:
+            await db.grvs.update_one(
+                {"id": grv_id, "status": "editing", "edit_operation_id": edit_id},
+                {"$set": {"status": status},
+                 "$unset": {
+                     "edit_operation_id": "",
+                     "edit_original_status": "",
+                     "edit_original_items": "",
+                     "edit_original_movement_ids": "",
+                     "edit_pending_payload": "",
+                 }},
+            )
+        raise
+
     await log_audit("grv", grv_id, "edited", user, before=before, after=updated)
     await emit_workflow_event("grv.updated", {
         **updated, "item_count": len(updated.get("items", [])),
@@ -17685,7 +18274,7 @@ def grv_accepted_value(grv):
     freight = D(grv.get("freight_cost", 0))
     vat_rate = D(grv.get("vat_rate", 0))
     taxable_subtotal = accepted_subtotal + freight
-    return r2(taxable_subtotal + (taxable_subtotal * vat_rate / D(100)))
+    return r2(taxable_subtotal + taxable_subtotal * vat_rate / D(100))
 
 
 def build_financial_report(start, end, mode, *, invoices, payments, linked_payments,

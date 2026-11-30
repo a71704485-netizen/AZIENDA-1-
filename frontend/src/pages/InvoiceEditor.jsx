@@ -15,6 +15,7 @@ import {
   usesUnifiedPriceList,
 } from "@/lib/company";
 import { PAYMENT_METHODS } from "@/lib/paymentMethods";
+import { availableAdvancePayment } from "@/lib/advancePayments.mjs";
 import { useAuth } from "@/context/AuthContext";
 import { Card, Btn, Input, Select, Textarea, Badge, Modal } from "@/components/common";
 import { Copy, Download, Save, Send, CreditCard, Plus, Trash2, ArrowLeft, Ban, Printer, AlertTriangle, Pencil, X, History, Eye, EyeOff, Archive, Check, SlidersHorizontal } from "lucide-react";
@@ -112,6 +113,8 @@ export default function InvoiceEditor({ express = false }) {
   const [selectedDeliveryNote, setSelectedDeliveryNote] = useState("");
   const [previousInvoices, setPreviousInvoices] = useState([]);
   const [customerBalanceBeforeInvoice, setCustomerBalanceBeforeInvoice] = useState(0);
+  const [advancePaymentAmount, setAdvancePaymentAmount] = useState(0);
+  const [showAdvancePayment, setShowAdvancePayment] = useState(false);
   const [loadingPreviousInvoices, setLoadingPreviousInvoices] = useState(false);
   const [prices, setPrices] = useState([]);
   const [customerInvoicePrices, setCustomerInvoicePrices] = useState([]);
@@ -140,6 +143,7 @@ export default function InvoiceEditor({ express = false }) {
   const [pdfAutoDownload, setPdfAutoDownload] = useState(false);
   const docRef = useRef(null);
   const zoneLookupRef = useRef(0);
+  const advancePaymentCustomerRef = useRef("");
   const saveLockRef = useRef(false);
   const pdfBusyRef = useRef(false);
   const [pdfBusy, setPdfBusy] = useState(false);
@@ -283,21 +287,34 @@ export default function InvoiceEditor({ express = false }) {
     if (id) {
       setPreviousInvoices([]);
       setLoadingPreviousInvoices(false);
+      setAdvancePaymentAmount(0);
+      setShowAdvancePayment(false);
+      advancePaymentCustomerRef.current = "";
       return;
     }
     if (!inv.customer_id) {
       setPreviousInvoices([]);
       setCustomerBalanceBeforeInvoice(0);
+      setAdvancePaymentAmount(0);
+      setShowAdvancePayment(false);
+      advancePaymentCustomerRef.current = "";
       setLoadingPreviousInvoices(false);
       return;
     }
 
     let active = true;
     setCustomerBalanceBeforeInvoice(0);
+    setAdvancePaymentAmount(0);
     setLoadingPreviousInvoices(true);
     api.getUncached(`/customers/${inv.customer_id}/summary`)
       .then((summary) => {
         if (!active) return;
+        const availableAdvance = availableAdvancePayment(summary.advance_payments, express);
+        setAdvancePaymentAmount(availableAdvance);
+        if (advancePaymentCustomerRef.current !== inv.customer_id) {
+          advancePaymentCustomerRef.current = inv.customer_id;
+          setShowAdvancePayment(availableAdvance > 0);
+        }
         const customerInvoices = summary.invoices || [];
         const existingInvoiceBalance = customerInvoices.reduce((total, invoice) => {
           if (["draft", "void"].includes(invoice.status)) return total;
@@ -321,6 +338,7 @@ export default function InvoiceEditor({ express = false }) {
         if (!active) return;
         setPreviousInvoices([]);
         setCustomerBalanceBeforeInvoice(0);
+        setAdvancePaymentAmount(0);
         toast.error(`Could not load previous invoice balances: ${apiError(error)}`);
       })
       .finally(() => {
@@ -1560,6 +1578,16 @@ export default function InvoiceEditor({ express = false }) {
                 />
                 <span>{customerBalanceLabels.option}</span>
               </label>
+              {advancePaymentAmount > 0 && <label className="flex items-start gap-2 border-b border-border pb-3 text-sm text-slate-600" data-testid="advance-payment-toggle">
+                <input
+                  type="checkbox"
+                  checked={showAdvancePayment}
+                  disabled={locked}
+                  onChange={(event) => setShowAdvancePayment(event.target.checked)}
+                  data-testid="include-advance-payment-checkbox"
+                />
+                <span>Show available advance payment in Invoice Summary</span>
+              </label>}
               {inv.status === "void" ? <p className="text-sm text-slate-400" data-testid="void-reason">This invoice is voided.{inv.void_reason ? ` Reason: ${inv.void_reason}` : ""}</p> : (
                 <div className="grid grid-cols-2 gap-2">
                   {id && inv.status === "draft" && !editing && <p className="col-span-2 text-sm text-amber-700" data-testid="draft-payment-guidance">Draft invoices cannot accept payments. Issue this invoice first.</p>}
@@ -1643,6 +1671,9 @@ export default function InvoiceEditor({ express = false }) {
                 {inv.tax_enabled && <div className="flex justify-between"><span className="text-slate-500">Tax</span><span className="font-mono">{fmtMoney(totals.tax)}</span></div>}
                 <div className="flex justify-between border-t border-border pt-3 text-base"><span className="font-bold text-slate-800">Total</span><span className="font-mono font-bold text-slate-900" data-testid="invoice-total">{fmtMoney(totals.total)}</span></div>
                 <div className="flex justify-between"><span className="text-slate-500">Amount Paid</span><span className="font-mono text-emerald-600">{fmtMoney(inv.amount_paid)}</span></div>
+                {showAdvancePayment && advancePaymentAmount > 0 && <div className="flex items-center justify-between gap-3 rounded-lg border-2 border-emerald-300 bg-emerald-50 px-3 py-3 text-lg font-extrabold text-emerald-900" data-testid="invoice-advance-payment">
+                  <span>Advance Payment</span><span className="font-mono text-2xl">{fmtMoney(advancePaymentAmount)}</span>
+                </div>}
                 <div className="flex justify-between"><span className="font-semibold text-slate-700">BLN (Balance Remaining)</span><span className="font-mono font-bold text-red-600" data-testid="invoice-outstanding">{fmtMoney(totals.outstanding)}</span></div>
               </fieldset>
             </Card>
