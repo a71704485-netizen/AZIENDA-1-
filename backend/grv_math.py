@@ -94,8 +94,15 @@ def recalculate_grv_totals(grv):
     vat_amount = (taxable_subtotal * vat_rate / Decimal("100")).quantize(
         Decimal("0.01"), rounding=ROUND_HALF_UP,
     )
-    total = taxable_subtotal + vat_amount
-    return {
+    calculated_total = taxable_subtotal + vat_amount
+    override = grv.get("total_including_vat_override")
+    total = (
+        _grv_decimal(override, "total including VAT override").quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP,
+        )
+        if override is not None else calculated_total
+    )
+    result = {
         "items": lines,
         "subtotal_accepted_value": _grv_float(subtotal, "accepted subtotal"),
         "taxable_subtotal": _grv_float(taxable_subtotal, "taxable subtotal"),
@@ -103,6 +110,11 @@ def recalculate_grv_totals(grv):
         "freight_cost": _grv_float(freight, "freight cost"),
         "total_including_vat": _grv_float(total, "total including VAT"),
     }
+    if override is not None:
+        result["total_including_vat_override"] = _grv_float(
+            total, "total including VAT override",
+        )
+    return result
 
 
 def validate_grv_line_quantities(line, *, remaining=None):

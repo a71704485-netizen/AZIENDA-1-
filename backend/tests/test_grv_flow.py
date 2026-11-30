@@ -755,6 +755,88 @@ def test_only_company_owners_can_recalculate_grv_totals(monkeypatch):
     assert "total_including_vat" not in fake_db.grvs.documents[0]
 
 
+def test_global_owner_can_override_and_reset_grv_total_only_in_superiqfoam(monkeypatch):
+    monkeypatch.setenv("ADMIN_EMAIL", "primary@example.test")
+    fake_db = FakeDatabase()
+    fake_db.grvs.documents = [{
+        "id": "grv-total-override",
+        "grv_number": "GRV-OVERRIDE",
+        "status": "completed",
+        "updated_at": "2026-11-01T10:00:00+00:00",
+        "items": [{"accepted_quantity": 2, "unit_cost": 50}],
+        "vat_rate": 15,
+        "freight_cost": 0,
+        "audit": [],
+    }]
+    _install_fake_grv_dependencies(monkeypatch, fake_db)
+
+    async def scenario():
+        owner = {
+            "id": "owner-1",
+            "email": "primary@example.test",
+            "role": "owner",
+            "_active_company_id": "superiqfoam",
+        }
+        updated = await server.update_grv_total_including_vat(
+            "grv-total-override",
+            server.GRVTotalOverrideIn(total_including_vat=88552000),
+            owner,
+        )
+        assert updated["total_including_vat"] == 88552000
+        assert updated["total_including_vat_override"] == 88552000
+        assert updated["subtotal_accepted_value"] == 100
+        assert updated["items"][0]["accepted_quantity"] == 2
+        assert updated["status"] == "completed"
+        assert updated["audit"][-1]["action"] == "total_including_vat_overridden"
+        assert fake_db.stock_movements.documents == []
+
+        reset = await server.update_grv_total_including_vat(
+            "grv-total-override",
+            server.GRVTotalOverrideIn(total_including_vat=None),
+            owner,
+        )
+        assert reset["total_including_vat"] == 115
+        assert "total_including_vat_override" not in reset
+        assert reset["audit"][-1]["action"] == "total_including_vat_override_cleared"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "user",
+    [
+        {
+            "id": "owner-1", "email": "primary@example.test", "role": "owner",
+            "_active_company_id": "iqfoam-manufactoring",
+        },
+        {
+            "id": "company-admin", "email": "primary@example.test", "role": "admin",
+            "_active_company_id": "superiqfoam",
+        },
+    ],
+)
+def test_only_global_owner_in_superiqfoam_can_override_grv_total(monkeypatch, user):
+    monkeypatch.setenv("ADMIN_EMAIL", "primary@example.test")
+    fake_db = FakeDatabase()
+    fake_db.grvs.documents = [{
+        "id": "grv-total-override",
+        "status": "completed",
+        "items": [{"accepted_quantity": 2, "unit_cost": 50}],
+        "vat_rate": 15,
+    }]
+    _install_fake_grv_dependencies(monkeypatch, fake_db)
+
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(server.update_grv_total_including_vat(
+            "grv-total-override",
+            server.GRVTotalOverrideIn(total_including_vat=200),
+            user,
+        ))
+
+    assert error.value.status_code == 403
+    assert "total_including_vat_override" not in fake_db.grvs.documents[0]
+
+
 def test_owner_can_correct_selected_thousandfold_grv_prices_without_changing_stock_or_status(monkeypatch):
     fake_db = FakeDatabase()
     incorrect_totals = [88552000, 143458400, 88550000]

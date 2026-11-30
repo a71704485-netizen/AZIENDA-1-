@@ -165,3 +165,21 @@ def test_legacy_grv_recalculation_keeps_per_container_basis_when_explicit():
 
     assert totals["subtotal_accepted_value"] == 192
     assert totals["total_including_vat"] == 192
+
+
+def test_grv_total_override_survives_recalculation_and_can_be_removed():
+    grv = {
+        "items": [{"accepted_quantity": 2, "unit_cost": 50}],
+        "vat_rate": 15,
+        "total_including_vat_override": 88552000,
+    }
+
+    totals = recalculate_grv_totals(grv)
+    assert totals["subtotal_accepted_value"] == 100
+    assert totals["vat_amount"] == 15
+    assert totals["total_including_vat"] == 88552000
+    assert totals["total_including_vat_override"] == 88552000
+    assert recalculate_grv_totals({
+        key: value for key, value in grv.items()
+        if key != "total_including_vat_override"
+    })["total_including_vat"] == 115

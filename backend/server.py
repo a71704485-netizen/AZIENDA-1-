@@ -15212,6 +15212,11 @@ class GRVIn(BaseModel):
             raise ValueError("VAT percentage must be finite")
         return value
 
+class GRVTotalOverrideIn(BaseModel):
+    total_including_vat: Optional[float] = Field(
+        default=None, ge=0, le=1_000_000_000_000_000, allow_inf_nan=False,
+    )
+
 class GRVDeleteIn(BaseModel):
     supervisor_password: Optional[str] = None
 
@@ -17037,6 +17042,79 @@ async def edit_grv(grv_id: str, body: GRVIn, user=Depends(get_current_user)):
         raise
 
     await log_audit("grv", grv_id, "edited", user, before=before, after=updated)
+    await emit_workflow_event("grv.updated", {
+        **updated, "item_count": len(updated.get("items", [])),
+    })
+    return updated
+
+@api.put("/grvs/{grv_id}/total-including-vat")
+async def update_grv_total_including_vat(
+    grv_id: str,
+    body: GRVTotalOverrideIn,
+    user=Depends(get_current_user),
+):
+    require_global_owner(user)
+    company_id = active_company_id.get() or user.get("_active_company_id")
+    if company_id != DEFAULT_COMPANY_ID:
+        raise HTTPException(403, "Manual GRV totals are only available in the SuperIQFoam profile")
+    grv = await db.grvs.find_one({"id": grv_id}, {"_id": 0})
+    if not grv:
+        raise HTTPException(404, "GRV not found")
+    if grv.get("status") in {"editing", "confirming", "reversing"}:
+        raise HTTPException(409, "Wait for the current GRV operation to finish before changing its total")
+
+    recalculation_input = dict(grv)
+    if body.total_including_vat is None:
+        recalculation_input.pop("total_including_vat_override", None)
+    else:
+        recalculation_input["total_including_vat_override"] = body.total_including_vat
+    try:
+        totals = recalculate_grv_totals(recalculation_input)
+    except (InvalidOperation, OverflowError, TypeError, ValueError) as error:
+        raise HTTPException(400, str(error)) from error
+
+    action = (
+        "total_including_vat_override_cleared"
+        if body.total_including_vat is None
+        else "total_including_vat_overridden"
+    )
+    audit = grv.get("audit", []) + [{
+        "action": action,
+        "by": user["email"],
+        "at": now_iso(),
+        "previous_total": grv.get("total_including_vat"),
+        "total": totals["total_including_vat"],
+    }]
+    values = {
+        key: totals[key]
+        for key in (
+            "subtotal_accepted_value", "taxable_subtotal", "vat_amount",
+            "freight_cost", "total_including_vat",
+        )
+    }
+    values.update({
+        "edited_by": user["email"],
+        "audit": audit,
+        "updated_at": now_iso(),
+    })
+    if body.total_including_vat is not None:
+        values["total_including_vat_override"] = totals["total_including_vat_override"]
+
+    update_filter = {"id": grv_id, "status": grv.get("status")}
+    if "updated_at" in grv:
+        update_filter["updated_at"] = grv["updated_at"]
+    update = {"$set": values}
+    if body.total_including_vat is None:
+        update["$unset"] = {"total_including_vat_override": ""}
+    changed = await db.grvs.update_one(update_filter, update)
+    if not changed.matched_count:
+        raise HTTPException(409, "GRV changed while updating its total; reload and try again")
+    updated = await db.grvs.find_one({"id": grv_id}, {"_id": 0})
+    await log_audit(
+        "grv", grv_id, action, user,
+        before={"total_including_vat": grv.get("total_including_vat")},
+        after={"total_including_vat": updated.get("total_including_vat")},
+    )
     await emit_workflow_event("grv.updated", {
         **updated, "item_count": len(updated.get("items", [])),
     })

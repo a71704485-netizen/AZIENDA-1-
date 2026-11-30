@@ -283,6 +283,11 @@ export default function GRV() {
   const [workingId, setWorkingId] = useState("");
   const canDeleteGRVs = !!(user?.is_owner || user?.is_company_owner);
   const canEditGRVs = !!(user?.is_owner && user?.is_primary_owner && !user?.is_worker);
+  const canEditGRVTotal = isSuperIQFoam
+    && !!(user?.is_owner && user?.is_primary_owner && !user?.is_worker);
+  const [editingTotal, setEditingTotal] = useState(false);
+  const [totalDraft, setTotalDraft] = useState("");
+  const [savingTotal, setSavingTotal] = useState(false);
 
   const refresh = useCallback(async () => {
     setRecords(null);
@@ -827,7 +832,44 @@ export default function GRV() {
     }
   };
 
+  const startEditingTotal = () => {
+    if (!viewTarget || !canEditGRVTotal) return;
+    setTotalDraft(String(
+      viewTarget.total_including_vat_override ?? savedGrvTotals(viewTarget).total,
+    ));
+    setEditingTotal(true);
+  };
+
+  const saveTotalOverride = async (total) => {
+    if (!viewTarget || savingTotal) return;
+    if (total !== null) {
+      const parsed = parseGrvDecimal(total);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1_000_000_000_000_000) {
+        toast.error("Enter a valid non-negative GRV total");
+        return;
+      }
+      total = parsed;
+    }
+    setSavingTotal(true);
+    try {
+      const updated = await api.put(
+        `/grvs/${viewTarget.id}/total-including-vat`,
+        { total_including_vat: total },
+      );
+      setViewTarget(updated);
+      setRecords((current) => current?.map((grv) => grv.id === updated.id ? updated : grv) || current);
+      setEditingTotal(false);
+      toast.success(total === null ? "GRV total reset to calculated value" : "GRV total updated");
+      await refresh();
+    } catch (error) {
+      toast.error(`Could not update GRV total: ${apiError(error)}`);
+    } finally {
+      setSavingTotal(false);
+    }
+  };
+
   const closeGRVView = () => {
+    setEditingTotal(false);
     setViewTarget(null);
     if (searchParams.has("id")) {
       const nextParams = new URLSearchParams(searchParams);
@@ -1432,7 +1474,62 @@ export default function GRV() {
                 <tr><td colSpan={4} className="px-3 py-2 text-right">Taxable subtotal</td><td className="px-3 py-2 text-right font-mono">{fmtMoney(savedGrvTotals(viewTarget).taxableSubtotal)}</td></tr>
                 <tr><td colSpan={4} className="px-3 py-2 text-right">VAT ({Number(viewTarget.vat_rate || 0)}%)</td><td className="px-3 py-2 text-right font-mono">{fmtMoney(savedGrvTotals(viewTarget).vatAmount)}</td></tr>
                 <tr><td colSpan={4} className="px-3 py-2 text-right">Freight Cost</td><td className="px-3 py-2 text-right font-mono">{fmtMoney(savedGrvTotals(viewTarget).freightAmount)}</td></tr>
-                <tr className="font-semibold"><td colSpan={4} className="px-3 py-2 text-right">Total including VAT</td><td className="px-3 py-2 text-right font-mono">{fmtMoney(savedGrvTotals(viewTarget).total)}</td></tr>
+                <tr className="font-semibold">
+                  <td colSpan={4} className="px-3 py-2 text-right">Total including VAT</td>
+                  <td className="px-3 py-2 text-right font-mono">
+                    {editingTotal ? (
+                      <div className="flex min-w-56 flex-col items-end gap-2">
+                        <Input
+                          label="Total including VAT (R)"
+                          type="text"
+                          inputMode="decimal"
+                          value={totalDraft}
+                          onChange={(event) => setTotalDraft(event.target.value)}
+                          disabled={savingTotal}
+                          data-testid="grv-total-override-input"
+                        />
+                        <div className="flex flex-wrap justify-end gap-1">
+                          <Btn
+                            type="button"
+                            disabled={savingTotal}
+                            onClick={() => saveTotalOverride(totalDraft)}
+                            data-testid="grv-save-total-override"
+                          >{savingTotal ? "Saving..." : "Save"}</Btn>
+                          {viewTarget.total_including_vat_override != null && (
+                            <Btn
+                              type="button"
+                              variant="outline"
+                              disabled={savingTotal}
+                              onClick={() => saveTotalOverride(null)}
+                              data-testid="grv-reset-total-override"
+                            >Use calculated</Btn>
+                          )}
+                          <Btn
+                            type="button"
+                            variant="outline"
+                            disabled={savingTotal}
+                            onClick={() => setEditingTotal(false)}
+                            data-testid="grv-cancel-total-override"
+                          >Cancel</Btn>
+                        </div>
+                      </div>
+                    ) : (
+                      canEditGRVTotal ? (
+                        <button
+                          type="button"
+                          onClick={startEditingTotal}
+                          className="inline-flex items-center gap-2 rounded px-1 py-0.5 font-mono hover:bg-slate-100"
+                          aria-label="Edit GRV total including VAT"
+                          title="Click to edit total including VAT"
+                          data-testid="grv-edit-total-override"
+                        >
+                          {fmtMoney(savedGrvTotals(viewTarget).total)}
+                          <Pencil size={14} className="text-slate-500" />
+                        </button>
+                      ) : fmtMoney(savedGrvTotals(viewTarget).total)
+                    )}
+                  </td>
+                </tr>
               </tfoot>
             </table>
           </div>
