@@ -193,21 +193,23 @@ const FINANCIAL_SECTIONS = [
   ["historical_cost_unavailable", "Historical cost unavailable", "Sales not linked to verified batch costs"],
   ["expenses", "Expenses", "Recorded expenses and completed fleet costs"],
   ["salaries", "Salaries", "Calculated gross payroll; monthly fixed pay is prorated to the period"],
-  ["buyings", "Buyings", "Purchases deducted in the cash-basis profit calculation"],
+  ["buyings", "Buyings", "Purchases deducted in the estimated profit calculation"],
   ["grvs", "GRV", "Accepted stock receipt value deducted in estimated company profit"],
 ];
 
 const MONEY_LABELS = [
-  ["total_invoices", "Total Invoiced · invoices issued", "invoice_count", "invoices"],
-  ["payments_received", "Payments Received · revenue", "payment_count", "payments"],
-  ["pending_payments", "Outstanding balances", null, "pending_payments"],
-  ["sales_revenue", "Invoiced sales", null, "invoices"],
+  ["total_invoices", "Sales · standard + Express invoices", "invoice_count", "invoices"],
+  ["payments_received", "Payments Received", "payment_count", "payments"],
+  ["pending_payments", "Outstanding BLN", null, "pending_payments"],
+  ["stock_value_zone2", "Zone 2 stock value", null, "profit_reconciliation"],
+  ["chemical_stock_value", "Chemical inventory value · ZAR", null, "profit_reconciliation"],
   ["cogs", "COGS", null, "cogs"],
   ["gross_profit", "Gross profit", null, "profit_reconciliation"],
   ["buyings", "Buyings", "buying_count", "buyings"],
   ["expenses", "Expenses", "expense_count", "expenses"],
   ["salaries", "Calculated salaries", "salary_count", "salaries"],
   ["grv", "GRV received", "grv_count", "grvs"],
+  ["profit_margin", "Profit margin", null, "profit_reconciliation"],
   ["final_profit", "Estimated company profit", null, "profit_reconciliation"],
 ];
 
@@ -258,6 +260,18 @@ function FinancialReport({ report, mode, onModeChange, category, onCategoryChang
   const money = (value) => value === null || value === undefined
     ? "Unavailable"
     : formatMoney(value);
+  const metricValue = (key) => {
+    if (key === "profit_margin") {
+      return summary.profit_margin == null ? "Unavailable" : `${Number(summary.profit_margin).toLocaleString("en-ZA", {
+        minimumFractionDigits: 1,
+        maximumFractionDigits: 1,
+      })}%`;
+    }
+    if (key === "stock_value_zone2" && summary.stock_value_zone2_status === "restricted") return "Restricted";
+    if (key === "chemical_stock_value" && summary.chemical_stock_value_status === "restricted") return "Restricted";
+    if (key === "chemical_stock_value" && summary.chemical_stock_value_status === "not_configured") return "Not configured";
+    return money(summary[key]);
+  };
   const profitClass = summary.final_profit === null || summary.final_profit === undefined
     ? "text-amber-700"
     : summary.final_profit < 0 ? "text-red-700" : "text-emerald-700";
@@ -340,16 +354,18 @@ function FinancialReport({ report, mode, onModeChange, category, onCategoryChang
             {MONEY_LABELS.map(([key, label, countKey, section]) => (
               <button type="button" key={key} onClick={() => openMetric(section)} className="rounded-xl border border-slate-200 bg-white p-4 text-left shadow-sm transition hover:border-sky-300 hover:shadow" data-testid={`financial-metric-${key}`}>
                 <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">{label}</span>
-                <span className={`mt-2 block text-xl font-bold tabular-nums ${key === "final_profit" ? profitClass : "text-slate-900"}`}>{money(summary[key])}</span>
+                <span className={`mt-2 block text-xl font-bold tabular-nums ${key === "final_profit" ? profitClass : "text-slate-900"}`}>{metricValue(key)}</span>
                 {countKey && <span className="mt-1 block text-xs text-slate-500">{summary[countKey] || 0} records</span>}
                 {key === "final_profit" && <span className="mt-1 block text-xs text-slate-500">{summary.profit_status}</span>}
+                {key === "stock_value_zone2" && summary.stock_value_zone2_unpriced_count > 0 && <span className="mt-1 block text-xs text-amber-700">{summary.stock_value_zone2_unpriced_count} stock items lack confirmed active prices</span>}
+                {key === "chemical_stock_value" && summary.chemical_stock_value_unvalued_count > 0 && <span className="mt-1 block text-xs text-amber-700">Chemical unit cost is not configured</span>}
               </button>
             ))}
           </div>
 
           {mode === "full_production_cost" && summary.historical_cost_unavailable_count > 0 && (
             <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900" role="status">
-              Historical cost is unavailable for {summary.historical_cost_unavailable_count} invoice(s). Their cost is excluded from verified COGS; company profit is still calculated from payments received and recorded costs.
+              Historical cost is unavailable for {summary.historical_cost_unavailable_count} invoice(s). Their cost is excluded from verified COGS; estimated profit uses the formula shown in the reconciliation below.
             </div>
           )}
           <div className="rounded-lg border border-sky-100 bg-sky-50 p-3 text-xs leading-5 text-sky-900">
@@ -474,14 +490,17 @@ function FinancialReport({ report, mode, onModeChange, category, onCategoryChang
           <section id="financial-section-profit_reconciliation" className="overflow-hidden rounded-xl border border-slate-200 bg-white">
             <button type="button" onClick={() => setOpenedSection(openedSection === "profit_reconciliation" ? "" : "profit_reconciliation")} className="w-full bg-slate-50 px-4 py-3 text-left font-semibold text-slate-800 hover:bg-slate-100">Profit reconciliation · {money(summary.final_profit)}</button>
             {(openedSection === "profit_reconciliation" || printing) && <div className="divide-y divide-slate-100 px-4 text-sm">
-              <div className="flex justify-between py-2"><span>Total invoiced · sales issued</span><span>{formatMoney(summary.sales_revenue)}</span></div>
-              <div className="flex justify-between py-2 font-semibold"><span>Revenue · payments received</span><span>{formatMoney(summary.payments_received)}</span></div>
-              <div className="flex justify-between py-2"><span>Verified historical COGS</span><span>{money(summary.cogs)}</span></div>
+              <div className="flex justify-between py-2"><span>Sales · standard + Express invoices</span><span>{formatMoney(summary.sales_revenue)}</span></div>
+              <div className="flex justify-between py-2"><span>Outstanding BLN · all issued invoices</span><span>{formatMoney(summary.pending_payments)}</span></div>
+              <div className="flex justify-between py-2"><span>Current Zone 2 stock value</span><span>{summary.stock_value_zone2_status === "restricted" ? "Restricted" : money(summary.stock_value_zone2)}</span></div>
+              {summary.stock_value_zone2_unpriced_count > 0 && <p className="py-2 text-xs text-amber-700">{summary.stock_value_zone2_unpriced_count} stock items lack confirmed active prices; estimated profit is unavailable.</p>}
               <div className="flex justify-between py-2"><span>Eligible recorded expenses</span><span>− {formatMoney(summary.expenses)}</span></div>
               <div className="flex justify-between py-2"><span>Buyings</span><span>− {formatMoney(summary.buyings)}</span></div>
               <div className="flex justify-between py-2"><span>Calculated gross salaries</span><span>− {formatMoney(summary.salaries)}</span></div>
               <div className="flex justify-between py-2"><span>Accepted GRV costs</span><span>− {formatMoney(summary.grv)}</span></div>
-              <p className="py-2 text-xs text-slate-500">Historical COGS is shown for reference and is not subtracted again; stock purchases are already deducted as Buyings and GRVs.</p>
+              <div className="flex justify-between py-2"><span>Chemical inventory value · ZAR (separate)</span><span>{summary.chemical_stock_value_status === "restricted" ? "Restricted" : summary.chemical_stock_value_status === "not_configured" ? "Not configured" : money(summary.chemical_stock_value)}</span></div>
+              <div className="flex justify-between py-2"><span>Profit margin · estimated profit / Sales</span><span>{metricValue("profit_margin")}</span></div>
+              <p className="py-2 text-xs text-slate-500">Payments received and verified historical COGS are shown separately for reference and are not added or deducted again.</p>
               <div className="flex justify-between py-3 font-bold"><span>Estimated company profit</span><span className={profitClass}>{money(summary.final_profit)}</span></div>
               <p className="pb-3 text-xs text-slate-500">{summary.profit_status}</p>
             </div>}

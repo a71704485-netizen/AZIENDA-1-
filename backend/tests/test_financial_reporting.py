@@ -57,6 +57,69 @@ def test_financial_record_dates_use_the_company_reporting_timezone():
         {"date": "2026-10-31T23:30:00+00:00"},
     ) == date(2026, 11, 1)
 
+
+def test_financial_zone2_stock_value_uses_confirmed_company_prices_and_current_stock():
+    token = server.active_company_id.set("superiqfoam")
+    try:
+        result = server.financial_stock_zone_value(
+            [
+                {"id": "stock-1", "product": "Simple", "size": "10 x 10", "current": 3},
+                {"id": "stock-2", "product": "Missing", "size": "1x1", "current": 5},
+                {"id": "stock-3", "product": "Simple", "size": "9x9", "current": 3},
+            ],
+            [
+                {"zone": 1, "category": "Standard", "size": "10 x 10",
+                 "price": 100, "active": True, "confirmed": True},
+                {"zone": 2, "category": "Standard", "size": "10 x 10",
+                 "price": 12, "active": True, "confirmed": True},
+                {"zone": 2, "category": "Standard", "size": "9x9",
+                 "price": 1.005, "active": True, "confirmed": True},
+                {"zone": 2, "category": "Missing", "size": "1x1",
+                 "price": 99, "active": True, "confirmed": False},
+            ],
+        )
+    finally:
+        server.active_company_id.reset(token)
+
+    assert result == {
+        "value": 39.02,
+        "unpriced_count": 1,
+        "zone": 2,
+        "status": "incomplete",
+    }
+
+
+def test_financial_zone2_value_uses_zone1_for_single_price_list_companies():
+    token = server.active_company_id.set("iqfoam-manufactoring")
+    try:
+        result = server.financial_stock_zone_value(
+            [{"product": "Simple", "size": "10x10", "current": 2}],
+            [
+                {"zone": 1, "category": "Simple", "size": "10x10",
+                 "price": 15, "active": True, "confirmed": True},
+                {"zone": 2, "category": "Simple", "size": "10x10",
+                 "price": 100, "active": True, "confirmed": True},
+            ],
+        )
+    finally:
+        server.active_company_id.reset(token)
+
+    assert result["value"] == 30
+    assert result["zone"] == 1
+
+
+def test_chemical_inventory_value_is_unavailable_without_a_verified_unit_cost():
+    result = server.financial_chemical_inventory_value([
+        {"capacity": 20, "count": 3, "quantity_used": 10},
+    ])
+    assert result == {
+        "value": None,
+        "unvalued_count": 1,
+        "status": "not_configured",
+    }
+    assert server.financial_chemical_inventory_value([])["value"] == 0
+
+
 def test_dashboard_period_ranges_include_full_previous_month_and_custom_bounds(monkeypatch):
     monkeypatch.setattr(server, "local_today", lambda: date(2026, 11, 30))
     assert server.dashboard_period_ranges("month") == (
@@ -194,6 +257,7 @@ def report_data(mode, salary_rows=()):
             {
                 "id": "grv", "received_date": "2026-10-31", "status": "completed",
                 "grv_number": "GRV-1", "items": [{"accepted_quantity": 3, "unit_cost": 10, "total_value": 30}],
+                "total_including_vat": 30,
             },
             {"id": "reversed-grv", "received_date": "2026-10-31", "status": "cancelled", "items": [{"total_value": 999}]},
         ],
@@ -224,6 +288,7 @@ def test_grv_report_value_includes_container_basis_freight_and_vat():
         ],
         "freight_cost": 14630,
         "vat_rate": 15,
+        "total_including_vat": 607166.08,
     }
 
     assert server.grv_accepted_value(grv) == 607166.08
@@ -243,14 +308,33 @@ def test_grv_report_value_includes_container_basis_freight_and_vat():
     assert next(day for day in report["daily"] if day["date"] == "2026-11-12")["grv"] == 607166.08
 
 
-def test_grv_report_value_keeps_legacy_line_fallback_and_zero_vat():
+def test_grv_without_valid_total_is_flagged_instead_of_using_line_value():
     grv = {
         "items": [{"accepted_quantity": 4, "unit_cost": 48}],
         "freight_cost": 0,
         "vat_rate": 0,
     }
 
-    assert server.grv_accepted_value(grv) == 192
+    assert server.grv_accepted_value(grv) is None
+
+    report = server.build_financial_report(
+        date(2026, 11, 1), date(2026, 11, 30), "expenses_only",
+        invoices=[], payments=[], linked_payments=[], expenses=[],
+        vehicle_records=[], buyings=[],
+        grvs=[{
+            "id": "grv-no-total", "received_date": "2026-11-12",
+            "status": "completed", "grv_number": "GRV-NO-TOTAL", **grv,
+        }],
+        invoice_movements=[],
+    )
+
+    assert report["summary"]["grv"] == 0
+    assert report["summary"]["grv_count"] == 0
+    assert report["summary"]["grv_manual_review_count"] == 1
+    assert report["transactions"]["grvs"] == []
+    assert report["transactions"]["grvs_manual_review"][0]["amount"] is None
+    assert report["transactions"]["grvs_manual_review"][0]["manual_review_required"] is True
+    assert next(day for day in report["daily"] if day["date"] == "2026-11-12")["grv"] == 0
 
 
 def test_grv_report_uses_saved_total_including_vat_when_available():
@@ -262,7 +346,17 @@ def test_grv_report_uses_saved_total_including_vat_when_available():
     }) == 71691
 
 
-def test_company_profit_uses_received_payments_and_deducts_all_expense_groups():
+def test_grv_report_rejects_invalid_official_total_without_reconstructing_it():
+    for total in ["", "not-a-number", -10, float("inf")]:
+        assert server.grv_accepted_value({
+            "items": [{"accepted_quantity": 4, "unit_cost": 48, "total_value": 192}],
+            "freight_cost": 12,
+            "vat_rate": 15,
+            "total_including_vat": total,
+        }) is None
+
+
+def test_company_profit_uses_sales_outstanding_stock_and_deducts_all_cost_groups():
     report = report_data("expenses_only", salary_rows=[{
         "employee_id": "employee-1", "name": "Worker", "gross_salary": 20,
     }])
@@ -276,7 +370,9 @@ def test_company_profit_uses_received_payments_and_deducts_all_expense_groups():
     assert summary["salaries"] == 20
     assert summary["cash_result"] == -110
     assert summary["cogs"] is None
-    assert summary["final_profit"] == -110
+    assert summary["stock_value_zone2"] == 0
+    assert summary["final_profit"] == 415
+    assert summary["profit_margin"] == 138.33
     assert summary["historical_cost_unavailable_count"] == 1
     assert [row["id"] for row in report["transactions"]["invoices"]] == [
         "invoice-known", "invoice-unknown",
@@ -527,7 +623,7 @@ def test_financial_report_deduplicates_payments_and_invoice_records_by_id():
     assert payment_day["payment_count"] == 1
 
 
-def test_financial_report_only_counts_main_invoices_but_keeps_both_payment_sections():
+def test_financial_report_sales_include_standard_and_express_invoices():
     standard_invoice = {
         "id": "standard-invoice", "number": "100", "date": "2026-10-27",
         "status": "issued", "total": 200, "customer_name": "Customer A",
@@ -560,12 +656,80 @@ def test_financial_report_only_counts_main_invoices_but_keeps_both_payment_secti
         invoice_movements=[],
     )
 
-    assert report["summary"]["total_invoices"] == 200
-    assert [row["id"] for row in report["transactions"]["invoices"]] == ["standard-invoice"]
+    assert report["summary"]["total_invoices"] == 500
+    assert [row["id"] for row in report["transactions"]["invoices"]] == [
+        "standard-invoice", "express-invoice",
+    ]
     assert report["summary"]["payments_received"] == 60
     assert {row["id"] for row in report["transactions"]["payments"]} == {
         "standard-payment", "express-payment",
     }
+    assert report["summary"]["final_profit"] == 940
+
+
+def test_estimated_profit_is_unavailable_when_zone2_stock_value_is_incomplete():
+    report = server.build_financial_report(
+        date(2026, 10, 1), date(2026, 10, 31), "expenses_only",
+        invoices=[{
+            "id": "invoice-1", "number": "100", "date": "2026-10-15",
+            "status": "issued", "total": 100,
+        }],
+        payments=[], linked_payments=[], expenses=[], vehicle_records=[],
+        buyings=[], grvs=[], invoice_movements=[],
+        stock_value_zone2=50,
+        stock_value_zone2_unpriced_count=1,
+        stock_value_zone2_status="incomplete",
+    )
+
+    assert report["summary"]["stock_value_zone2"] == 50
+    assert report["summary"]["final_profit"] is None
+    assert report["summary"]["profit_margin"] is None
+
+
+def test_estimated_profit_uses_requested_formula_and_keeps_chemical_value_separate():
+    report = server.build_financial_report(
+        date(2026, 10, 1), date(2026, 10, 31), "expenses_only",
+        invoices=[{
+            "id": "invoice-1", "number": "100", "date": "2026-10-15",
+            "status": "issued", "total": 200, "amount_paid": 100,
+        }],
+        payments=[], linked_payments=[],
+        expenses=[{"id": "expense-1", "date": "2026-10-15", "amount": 10}],
+        vehicle_records=[],
+        buyings=[{"id": "buying-1", "date": "2026-10-15", "amount": 20}],
+        grvs=[{
+            "id": "grv-1", "received_date": "2026-10-15",
+            "status": "completed", "total_including_vat": 30,
+        }],
+        invoice_movements=[], salary_rows=[{"gross_salary": 10}],
+        stock_value_zone2=500,
+        chemical_stock_value=10000,
+    )
+
+    assert report["summary"]["pending_payments"] == 100
+    assert report["summary"]["stock_value_zone2"] == 500
+    assert report["summary"]["chemical_stock_value"] == 10000
+    assert report["summary"]["final_profit"] == 730
+    assert report["summary"]["profit_margin"] == 365
+
+
+def test_financial_report_with_restricted_inventory_does_not_expose_stock_value():
+    assert server.can_view_stock_costs({"_active_role": "owner"}) is True
+    assert server.can_view_stock_costs({"_active_role": "user"}) is False
+
+    report = server.build_financial_report(
+        date(2026, 10, 1), date(2026, 10, 31), "expenses_only",
+        invoices=[], payments=[], linked_payments=[], expenses=[],
+        vehicle_records=[], buyings=[], grvs=[], invoice_movements=[],
+        stock_value_zone2=None,
+        stock_value_zone2_status="restricted",
+        chemical_stock_value=None,
+        chemical_stock_value_status="restricted",
+    )
+
+    assert report["summary"]["stock_value_zone2"] is None
+    assert report["summary"]["chemical_stock_value"] is None
+    assert report["summary"]["final_profit"] is None
 
 
 def test_full_production_cost_never_fills_missing_cost_from_current_stock():
@@ -574,7 +738,7 @@ def test_full_production_cost_never_fills_missing_cost_from_current_stock():
     assert summary["known_cogs"] == 60
     assert summary["cogs"] is None
     assert summary["gross_profit"] is None
-    assert summary["final_profit"] == -90
+    assert summary["final_profit"] == 435
     missing = report["transactions"]["historical_cost_unavailable"]
     assert len(missing) == 1
     assert missing[0]["id"] == "invoice-unknown"
@@ -592,9 +756,9 @@ def test_full_cost_rejects_partial_or_missing_batch_allocation():
                                "batch_allocations": [{"quantity": 1, "unit_cost": 3}]}],
     }
     report = server.build_financial_report(date(2026, 10, 26), date(2026, 11, 1), "full_production_cost", **inputs)
-    assert report["summary"]["final_profit"] == 0
+    assert report["summary"]["final_profit"] == 40
     assert report["summary"]["historical_cost_unavailable_count"] == 1
-    assert full["summary"]["final_profit"] == -90
+    assert full["summary"]["final_profit"] == 435
 
 
 def test_fifo_stock_cost_allocation_uses_receipt_cost_not_current_stock_cost():
@@ -718,12 +882,14 @@ def test_edited_invoice_cogs_nets_returned_batch_allocations():
         ],
     )
     assert report["summary"]["cogs"] == 30
-    assert report["summary"]["final_profit"] == 0
+    assert report["summary"]["final_profit"] == 200
 
 
 
-def test_legacy_kgr_grv_report_recalculates_saved_per_container_lines_and_includes_vat():
+def test_legacy_kgr_grv_without_official_total_is_flagged_for_manual_review():
     grv = {
+        "purpose": "raw_material",
+        "is_chemical": True,
         "items": [{
             "accepted_quantity": 80,
             "container_count": 80,
@@ -737,7 +903,7 @@ def test_legacy_kgr_grv_report_recalculates_saved_per_container_lines_and_includ
         "vat_rate": 15,
     }
 
-    assert server.grv_accepted_value(grv) == 717738
+    assert server.grv_accepted_value(grv) is None
 
     report = server.build_financial_report(
         date(2026, 11, 1), date(2026, 11, 30), "expenses_only",
@@ -749,8 +915,10 @@ def test_legacy_kgr_grv_report_recalculates_saved_per_container_lines_and_includ
         }],
         invoice_movements=[],
     )
-    assert report["summary"]["grv"] == 717738
-    assert report["transactions"]["grvs"][0]["amount"] == 717738
+    assert report["summary"]["grv"] == 0
+    assert report["summary"]["grv_manual_review_count"] == 1
+    assert report["transactions"]["grvs"] == []
+    assert report["transactions"]["grvs_manual_review"][0]["grv_number"] == "GRV-KGR-LEGACY"
 
 
 def test_kilogram_unit_with_explicit_per_container_basis_remains_per_container():
@@ -766,5 +934,6 @@ def test_kilogram_unit_with_explicit_per_container_basis_remains_per_container()
         }],
         "freight_cost": 0,
         "vat_rate": 0,
+        "total_including_vat": 192,
     }
     assert server.grv_accepted_value(grv) == 192

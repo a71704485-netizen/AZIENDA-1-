@@ -34,6 +34,16 @@ export function buildFinancialReportPdfData(report) {
     .map(([category, amount]) => ({ category, amount }))
     .sort((a, b) => a.category.localeCompare(b.category));
   const profit = summary.final_profit == null ? null : Number(summary.final_profit);
+  const stockValue = summary.stock_value_zone2 == null ? null : Number(summary.stock_value_zone2);
+  const chemicalValue = summary.chemical_stock_value == null ? null : Number(summary.chemical_stock_value);
+  const stockValueLabel = summary.stock_value_zone2_status === "restricted"
+    ? "Restricted"
+    : stockValue == null ? "Unavailable" : formatMoney(stockValue);
+  const chemicalValueLabel = summary.chemical_stock_value_status === "restricted"
+    ? "Restricted"
+    : summary.chemical_stock_value_status === "not_configured"
+      ? "Not configured"
+      : chemicalValue == null ? "Unavailable" : formatMoney(chemicalValue);
   return {
     companyName: report.company_name || "Company",
     title: periodTitle(report),
@@ -44,17 +54,23 @@ export function buildFinancialReportPdfData(report) {
       { label: "TOTAL PAYMENTS RECEIVED", value: formatMoney(summary.payments_received) },
       { label: "OUTSTANDING BALANCES", value: formatMoney(summary.pending_payments) },
       { label: "TOTAL EXPENSES", value: formatMoney(summary.expenses) },
+      { label: "ZONE 2 STOCK VALUE", value: stockValueLabel },
+      { label: "CHEMICAL INVENTORY VALUE · ZAR", value: chemicalValueLabel },
       { label: "ESTIMATED PROFIT", value: profit == null ? "Unavailable" : formatMoney(profit) },
-      { label: "PROFIT MARGIN · OF SALES", value: profit == null || sales <= 0 ? "—" : percentage(profit, sales) },
+      { label: "PROFIT MARGIN · OF SALES", value: summary.profit_margin == null
+        ? (profit == null || sales <= 0 ? "—" : percentage(profit, sales))
+        : `${Number(summary.profit_margin).toLocaleString("en-ZA", { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%` },
     ],
     overview: [
-      { label: "Total Invoiced / Sales", amount: summary.total_invoices },
+      { label: "Sales · standard + Express invoices", amount: summary.total_invoices },
       { label: "Total Payments Received", amount: summary.payments_received },
       { label: "Outstanding Balances · all issued invoices", amount: summary.pending_payments },
+      { label: "Current Zone 2 Stock Value", amount: stockValue, amountText: stockValueLabel },
       { label: "Business Expenses", amount: summary.expenses },
       { label: "Buyings", amount: summary.buyings },
       { label: "Calculated Salaries", amount: summary.salaries },
       { label: "Accepted GRV Costs", amount: summary.grv },
+      { label: "Chemical Inventory Value · ZAR (separate)", amount: chemicalValue, amountText: chemicalValueLabel },
       { label: "Estimated Company Profit", amount: profit },
     ].map((row) => ({
       ...row,
@@ -133,13 +149,13 @@ function drawMetrics(pdf, metrics, y, margin, width) {
   const gap = 2;
   const cellWidth = (width - gap) / 2;
   const cellHeight = 15;
-  const fills = [COLORS.blueTint, COLORS.blueTint, COLORS.goldTint, COLORS.blueTint, COLORS.greenTint, COLORS.greenTint];
+  const fills = [COLORS.blueTint, COLORS.blueTint, COLORS.goldTint, COLORS.blueTint, COLORS.blueTint, COLORS.goldTint, COLORS.greenTint, COLORS.greenTint];
   metrics.forEach((metric, index) => {
     const row = Math.floor(index / 2);
     const column = index % 2;
     const x = margin + column * (cellWidth + gap);
     const cellY = y + row * (cellHeight + gap);
-    pdf.setFillColor(...fills[index]);
+    pdf.setFillColor(...(fills[index] || COLORS.blueTint));
     pdf.roundedRect(x, cellY, cellWidth, cellHeight, 1, 1, "F");
     pdf.setFont("helvetica", "bold");
     pdf.setFontSize(7);
@@ -149,7 +165,7 @@ function drawMetrics(pdf, metrics, y, margin, width) {
     pdf.setTextColor(...COLORS.navy);
     pdf.text(pdf.splitTextToSize(metric.value, cellWidth - 8), x + cellWidth / 2, cellY + 11, { align: "center" });
   });
-  return y + 3 * cellHeight + 2 * gap;
+  return y + Math.ceil(metrics.length / 2) * (cellHeight + gap) - gap;
 }
 
 function drawTable(pdf, data, {
@@ -238,7 +254,7 @@ export async function downloadFinancialReportPdf(report) {
     width: contentWidth,
     columns: [
       { label: "Item", start: 0, width: 0.55, value: (row) => row.label },
-      { label: "Amount", start: 0.55, width: 0.27, align: "right", value: (row) => row.amount == null ? "Unavailable" : formatMoney(row.amount) },
+      { label: "Amount", start: 0.55, width: 0.27, align: "right", value: (row) => row.amount == null ? row.amountText || "Unavailable" : formatMoney(row.amount) },
       { label: "% of Sales", start: 0.82, width: 0.18, align: "right", value: (row) => row.percent },
     ],
     rows: data.overview,
@@ -317,6 +333,19 @@ export async function downloadFinancialReportPdf(report) {
     }
     pdf.text(formatMoney(item.value), pageWidth - margin, y + 4.5, { align: "right" });
     y += 8;
+  });
+
+  y = startSection(pdf, data, "5. Accounting Notes", y + 5, margin, contentWidth);
+  y = drawTable(pdf, data, {
+    x: margin,
+    y,
+    width: contentWidth,
+    columns: [
+      { label: "Report basis", start: 0, width: 1, value: (row) => row.note },
+    ],
+    rows: data.notes.map((note) => ({ note })),
+    emptyText: "No accounting notes.",
+    rowHeight: 8,
   });
 
   const filenameCompany = data.companyName.replace(/[^a-z0-9]+/gi, "_");

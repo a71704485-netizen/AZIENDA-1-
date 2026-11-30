@@ -43,6 +43,7 @@ from grv_math import (
     aggregate_accepted_stock_lines,
     grv_confirmation_status,
     grv_line_total_value,
+    raw_material_line_total_value,
     recalculate_grv_totals,
     validate_grv_line_quantities,
 )
@@ -5392,50 +5393,30 @@ class PriceIn(BaseModel):
         return value
 
 class CustomerInvoicePriceIn(BaseModel):
-    zone: int = Field(default=1, ge=1, le=2)
-    category: str = Field(default="", max_length=100)
-    size: str = Field(default="", max_length=100)
-    description: str = Field(default="", max_length=200)
+    zone: int = Field(ge=1, le=2)
+    category: str = Field(min_length=1, max_length=100)
+    size: str = Field(min_length=1, max_length=100)
     price: float = Field(ge=0, allow_inf_nan=False)
 
-    @field_validator("category", "size", "description")
+    @field_validator("category", "size")
     @classmethod
     def customer_price_label_required(cls, value):
-        return " ".join((value or "").split())
-
-    @model_validator(mode="after")
-    def customer_price_product_required(self):
-        has_category = bool(self.category)
-        has_size = bool(self.size)
-        if has_category != has_size:
-            raise ValueError("Category and size must be provided together")
-        if self.description and (has_category or has_size):
-            raise ValueError("Use either category and size or a description")
-        if not self.description and not (has_category and has_size):
-            raise ValueError("A product category and size or a description is required")
-        return self
+        value = value.strip()
+        if not value:
+            raise ValueError("Category and size are required")
+        return value
 
 class CustomerInvoicePricesIn(BaseModel):
     items: List[CustomerInvoicePriceIn] = Field(default_factory=list, max_length=500)
 
-
-def customer_invoice_price_key(item):
-    # Customer-specific prices are shared across zones. Legacy records without
-    # zone_independent remain available as zone-specific fallbacks in the UI.
-    return (
-        str(item.get("category") or "").strip().casefold(),
-        canonical_price_size(item.get("size") or "").casefold(),
-        " ".join(str(item.get("description") or "").split()).casefold(),
-    )
-
-
 @api.get("/invoices/customer-prices/{cid}")
 async def get_customer_invoice_prices(cid: str, user=Depends(get_current_user)):
+    if (active_company_id.get() or DEFAULT_COMPANY_ID) != DEFAULT_COMPANY_ID:
+        raise HTTPException(404, "Customer-specific invoice prices are not available")
     customer = await db.customers.find_one({"id": cid}, {"_id": 0, "invoice_prices": 1})
     if customer is None:
         raise HTTPException(404, "Customer not found")
     return customer.get("invoice_prices", [])
-
 
 @api.put("/invoices/customer-prices/{cid}")
 async def save_customer_invoice_prices(
@@ -5443,51 +5424,33 @@ async def save_customer_invoice_prices(
     body: CustomerInvoicePricesIn,
     user=Depends(get_current_user),
 ):
-    if worker_restrictions_apply(user) and not user.get("worker_can_edit_invoice_prices"):
-        raise HTTPException(403, "You do not have permission to save customer-specific invoice prices")
+    if (active_company_id.get() or DEFAULT_COMPANY_ID) != DEFAULT_COMPANY_ID:
+        raise HTTPException(404, "Customer-specific invoice prices are not available")
     before = await db.customers.find_one({"id": cid}, {"_id": 0, "invoice_prices": 1})
     if before is None:
         raise HTTPException(404, "Customer not found")
-
-    company_id = active_company_id.get() or DEFAULT_COMPANY_ID
-    prices = []
-    for item in body.items:
-        data = item.model_dump()
-        if not data.get("description"):
-            data.pop("description", None)
-        if not uses_price_zones(company_id):
-            data["zone"] = 1
-        data["zone_independent"] = True
-        prices.append(data)
-
-    keys = [customer_invoice_price_key(item) for item in prices]
+    prices = [item.model_dump() for item in body.items]
+    keys = [
+        (item["zone"], item["category"].casefold(), item["size"].casefold())
+        for item in prices
+    ]
     if len(keys) != len(set(keys)):
-        raise HTTPException(422, "Each customer price must identify a unique product")
-
-    saved = list(before.get("invoice_prices", []))
-    for key, item in zip(keys, prices):
-        # Update only a previously saved zone-independent price. Keep legacy
-        # zone-specific records intact so no historical customer price is lost.
-        match_index = next(
-            (
-                index for index, existing in enumerate(saved)
-                if existing.get("zone_independent") is True
-                and customer_invoice_price_key(existing) == key
-            ),
-            None,
-        )
-        if match_index is None:
-            saved.append(item)
-        else:
-            saved[match_index] = item
-
-    if saved != before.get("invoice_prices", []):
-        await update_doc("customers", cid, {"invoice_prices": saved})
-        await log_audit(
-            "customer", cid, "invoice_prices_updated", user,
-            before={"invoice_prices": before.get("invoice_prices", [])},
-            after={"invoice_prices": saved},
-        )
+        raise HTTPException(422, "Each customer price must have a unique zone, category and size")
+    merged = {
+        (item["zone"], item["category"].casefold(), item["size"].casefold()): item
+        for item in before.get("invoice_prices", [])
+    }
+    merged.update(dict(zip(keys, prices)))
+    saved = sorted(
+        merged.values(),
+        key=lambda item: (item["zone"], item["category"].casefold(), item["size"].casefold()),
+    )
+    await update_doc("customers", cid, {"invoice_prices": saved})
+    await log_audit(
+        "customer", cid, "invoice_prices_updated", user,
+        before={"invoice_prices": before.get("invoice_prices", [])},
+        after={"invoice_prices": saved},
+    )
     return saved
 
 @api.get("/prices")
@@ -7635,7 +7598,6 @@ class StockIn(BaseModel):
         if value is not None and (not math.isfinite(value) or value < 0):
             raise ValueError("Amount must be a finite non-negative number")
         return value
-
 
 
 RIGHT_STOCK_UPDATE_ITEMS = [
@@ -9962,8 +9924,7 @@ def piecework_includes_sunday(employee_name):
 
 
 def uses_daily_piecework_rates(employee):
-    employee_name = employee.get("name") if isinstance(employee, dict) else employee
-    normalized_name = " ".join((employee_name or "").split()).upper()
+    normalized_name = " ".join((employee.get("name") or "").split()).upper()
     return normalized_name in seed_data.PIECEWORK_EMPLOYEE_NAMES
 
 
@@ -10369,27 +10330,6 @@ class PieceProductionIn(BaseModel):
     def piece_date_valid(cls, value):
         return validate_iso_date(value)
 
-async def ensure_piecework_period_unpaid(employee_id, work_date):
-    work_day = date.fromisoformat(work_date)
-    week_start = work_day - timedelta(days=work_day.weekday())
-    week_end = week_start + timedelta(days=5)
-    payroll_key = salary_payroll_key("weekly", week_start.isoformat(), week_end.isoformat())
-    account = None
-    payment = None
-    account_collection = getattr(db, "salary_weekly_payment_accounts", None)
-    payment_collection = getattr(db, "salary_payments", None)
-    if account_collection is not None:
-        account = await account_collection.find_one(
-            {"id": f"{payroll_key}:{employee_id}"}, {"_id": 0}
-        )
-    if payment_collection is not None:
-        payment = await payment_collection.find_one(
-            {"employee_id": employee_id, "payroll_key": payroll_key}, {"_id": 0}
-        )
-    if int((account or {}).get("paid_amount_cents") or 0) > 0 or payment:
-        raise HTTPException(409, "Piecework cannot be changed after a salary payment has been recorded")
-
-
 @api.get("/piece-production")
 async def get_piece_production(start_date: str, end_date: str, user=Depends(get_current_user)):
     salary_period_dates(start_date, end_date)
@@ -10408,7 +10348,6 @@ async def piecework_week_snapshot(employee_id, work_date, employee_name):
         include_sunday=piecework_includes_sunday(employee_name),
         start_date=week_start.isoformat(),
         end_date=week_end.isoformat(),
-        daily_rate_tiers=uses_daily_piecework_rates(employee_name),
     )
     return result["weeks"][0]
 
@@ -10424,9 +10363,6 @@ async def save_piece_production(body: PieceProductionIn, user=Depends(get_curren
         raise HTTPException(404, "Employee not found")
     if not is_piece_paid_employee(employee):
         raise HTTPException(400, "Piece production is only available for piece-paid employees")
-    if not uses_daily_piecework_rates(employee):
-        raise HTTPException(400, "This piecework editor is restricted to Ayanda Tailor and Asive Tailor")
-    await ensure_piecework_period_unpaid(body.employee_id, body.date)
     data = {**body.model_dump(), "employee_name": employee.get("name", "")}
     work_date = date.fromisoformat(body.date)
     previous_calculation = await piecework_week_snapshot(body.employee_id, work_date, employee.get("name", ""))
@@ -10484,7 +10420,6 @@ async def delete_piece_production(record_id: str, user=Depends(get_current_user)
     employee = await db.employees.find_one({"id": record.get("employee_id")}, {"_id": 0})
     employee_name = (employee or {}).get("name") or record.get("employee_name", "")
     work_date = date.fromisoformat(record["date"])
-    await ensure_piecework_period_unpaid(record["employee_id"], record["date"])
     previous_calculation = await piecework_week_snapshot(record["employee_id"], work_date, employee_name)
     audit_reason = (
         "Historical production deletion preserves the prior weekly calculation in this audit entry."
@@ -10600,24 +10535,19 @@ async def salary_report(start_date, end_date, *, include_monthly_salaries=False)
         overtime_hours = sum(day["overtime_hours"] for day in days)
         present_days = sum(day["status"] == "Present" for day in days)
         half_days = sum(day["status"] == "Half Day" for day in days)
-        worked_days = r2(D(present_days) + D(half_days) * D("0.5"))
         for day in days:
             if is_monthly_fixed:
                 day["regular_pay"] = 0
                 day["overtime_pay"] = 0
-            elif not is_piece_paid:
-                day["regular_pay"] = r2(
-                    D(weekly_salary or 0)
-                    * D("1" if day["status"] == "Present" else "0.5" if day["status"] == "Half Day" else "0")
-                    / D(STANDARD_PAID_DAYS_PER_WEEK)
-                )
-                day["overtime_pay"] = r2(D(day["overtime_hours"]) * D(OVERTIME_HOURLY_RATE))
             else:
-                day["regular_pay"] = r2(
-                    D(weekly_salary or 0)
-                    * D(day.get("attendance_fraction", 0))
-                    / D(STANDARD_PAID_DAYS_PER_WEEK)
+                pay_divisor = D(employee.get("pay_divisor", 48))
+                salary_rule = calculate_salary_rule(
+                    weekly_salary or 0,
+                    day["worked_hours"],
+                    overtime_amount=0,
+                    divisor=float(pay_divisor),
                 )
+                day["regular_pay"] = r2(salary_rule["regular_pay"])
                 configured_overtime_rate = employee.get("overtime_rate")
                 if configured_overtime_rate is not None:
                     day["overtime_pay"] = r2(D(day["overtime_hours"]) * D(configured_overtime_rate))
@@ -10628,25 +10558,17 @@ async def salary_report(start_date, end_date, *, include_monthly_salaries=False)
                     ))
             day["pay"] = r2(D(day["regular_pay"]) + D(day["overtime_pay"]))
         override_weeks = {}
-        effective_overtime_rate = (
-            D(OVERTIME_HOURLY_RATE) if not is_piece_paid and not is_monthly_fixed
-            else employee.get("overtime_rate")
-        )
+        effective_overtime_rate = employee.get("overtime_rate")
         for day in days:
             if day.get("salary_overtime_override") is None:
                 continue
             work_date = date.fromisoformat(day["date"])
             week_start = work_date - timedelta(days=work_date.weekday())
-            overtime_rate = (
-                D(OVERTIME_HOURLY_RATE)
-                if not is_piece_paid and not is_monthly_fixed
-                else D(day.get("salary_overtime_rate_override", employee.get(
-                    "overtime_rate", OVERTIME_HOURLY_RATE,
-                )))
-            )
             override_weeks[week_start] = (
                 D(day["salary_overtime_override"]),
-                overtime_rate,
+                D(day.get("salary_overtime_rate_override", employee.get(
+                    "overtime_rate", OVERTIME_HOURLY_RATE,
+                ))),
             )
         if override_weeks and not is_monthly_fixed:
             for week_start, (override_hours, overtime_rate) in override_weeks.items():
@@ -10687,13 +10609,11 @@ async def salary_report(start_date, end_date, *, include_monthly_salaries=False)
         ))
         regular_pay = r2(sum(
             (
-                D(weekly_salary)
-                * D("1" if day["status"] == "Present" else "0.5" if day["status"] == "Half Day" else "0")
-                / D(STANDARD_PAID_DAYS_PER_WEEK)
+                D(weekly_salary) * D(day["worked_hours"]) / D(employee.get("pay_divisor", 48))
                 for day in days
             ),
             Decimal("0"),
-        )) if not is_piece_paid and not is_monthly_fixed else 0
+        )) if not is_monthly_fixed else 0
         overtime_pay = r2(sum(
             (D(day["overtime_pay"]) for day in days),
             Decimal("0"),
@@ -10805,9 +10725,9 @@ async def salary_report(start_date, end_date, *, include_monthly_salaries=False)
         if not is_piece_paid and not is_monthly_fixed:
             standard_salary_detail = calculate_salary_rule(
                 weekly_salary or 0,
-                float(worked_days),
+                worked_hours,
                 overtime_amount=overtime_pay,
-                divisor=STANDARD_PAID_DAYS_PER_WEEK,
+                divisor=float(employee.get("pay_divisor", 48)),
             )
         result.append({
             "employee_id": employee["id"], "name": employee.get("name", ""),
@@ -10835,10 +10755,6 @@ async def salary_report(start_date, end_date, *, include_monthly_salaries=False)
             "piece_days": employee_piecework["days"],
             "piece_weeks": employee_piecework["weeks"],
             "days": days, "present_days": present_days, "half_days": half_days,
-            "worked_days": float(worked_days),
-            "total_days_worked": float(worked_days),
-            "fixed_weekly_salary": r2(weekly_salary) if not is_piece_paid and not is_monthly_fixed and weekly_salary is not None else None,
-            "normal_salary": regular_pay if not is_piece_paid and not is_monthly_fixed else 0,
             "worked_hours": worked_hours,
             "regular_hours": regular_hours, "overtime_hours": overtime_hours,
             "regular_pay": regular_pay, "overtime_pay": overtime_pay, "gross_salary": gross,
@@ -11311,8 +11227,6 @@ async def record_weekly_salary_payment(
         return duplicate
 
     existing_paid_cents = int((account or {}).get("paid_amount_cents") or 0)
-    if existing_paid_cents > 0:
-        raise HTTPException(409, "A salary payment has already been recorded for this employee and week")
     if existing_paid_cents + amount_cents > due_cents:
         raise HTTPException(400, "Payment cannot exceed the remaining salary balance")
     payment_id = new_id()
@@ -11545,23 +11459,7 @@ async def add_salary_advance(body: SalaryAdvanceIn, user=Depends(get_current_use
         raise HTTPException(422, "Borrowed amount must be at least one cent")
     record = await insert("salary_advances", {**body.model_dump(), "amount": amount})
     await log_audit("salary_advance", record["id"], "created", user, after=record)
-
-    # Return the employee's live outstanding balance so the Salary table can
-    # display the newly added amount immediately, regardless of payroll week.
-    advances, cuts = await asyncio.gather(
-        listall("salary_advances", {"employee_id": body.employee_id, "voided": {"$ne": True}}),
-        listall("salary_cuts", {"employee_id": body.employee_id, "voided": {"$ne": True}}),
-    )
-    outstanding_balance = sum(
-        (D(item.get("amount", 0)) for item in advances), Decimal("0")
-    ) - sum(
-        (D(item.get("amount", 0)) for item in cuts), Decimal("0")
-    )
-    return {
-        **record,
-        "balance": r2(outstanding_balance),
-        "available_balance": r2(outstanding_balance),
-    }
+    return record
 
 @api.delete("/salaries/history/{eid}")
 async def clear_salary_history(eid: str, user=Depends(get_current_user)):
@@ -15237,6 +15135,23 @@ class GRVPriceCorrectionIn(BaseModel):
             raise ValueError("Each GRV can only be corrected once per request")
         return self
 
+class GRVRawValueRecalculationItemIn(BaseModel):
+    grv_id: str = Field(min_length=1)
+    line_index: int = Field(ge=0)
+    previous_value: float = Field(ge=0, allow_inf_nan=False)
+    new_value: float = Field(ge=0, allow_inf_nan=False)
+
+class GRVRawValueRecalculationIn(BaseModel):
+    company_profile_id: Optional[str] = None
+    items: List[GRVRawValueRecalculationItemIn] = Field(min_length=1, max_length=10000)
+
+    @model_validator(mode="after")
+    def recalculation_lines_are_unique(self):
+        keys = [(item.grv_id, item.line_index) for item in self.items]
+        if len(set(keys)) != len(keys):
+            raise ValueError("Each GRV line can only be recalculated once per request")
+        return self
+
 class MonthlyBusinessPurchaseIn(BaseModel):
     name: str
     supplier_name: Optional[str] = ""
@@ -17065,6 +16980,11 @@ async def update_grv_total_including_vat(
 
     recalculation_input = dict(grv)
     if body.total_including_vat is None:
+        if _grv_official_total(grv) is None:
+            raise HTTPException(
+                409,
+                "This GRV has no valid Total Including VAT to restore; enter the verified document total manually",
+            )
         recalculation_input.pop("total_including_vat_override", None)
     else:
         recalculation_input["total_including_vat_override"] = body.total_including_vat
@@ -17627,56 +17547,232 @@ async def rebuild_company_inventory_from_grvs(user=Depends(get_current_user)):
     return await rebuild_superiqfoam_company_inventory(user)
 
 
-@api.post("/grvs/recalculate-totals")
-async def recalculate_all_grv_totals(user=Depends(get_current_user)):
-    require_grv_delete_owner(user)
-    prepared = []
-    async for grv in db.grvs.find({}, {"_id": 0}):
-        if not grv.get("id"):
-            raise HTTPException(422, "A GRV is missing its record ID; no totals were changed")
-        try:
-            totals = recalculate_grv_totals(grv)
-        except (InvalidOperation, OverflowError, TypeError, ValueError) as error:
-            reference = grv.get("grv_number") or grv["id"]
-            raise HTTPException(
-                422,
-                f"Could not recalculate GRV {reference}; no totals were changed: {error}",
-            ) from error
-        prepared.append((grv, totals))
+def _grv_official_total(grv):
+    value = grv.get("total_including_vat")
+    if value is None:
+        return None
+    try:
+        total = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    if not total.is_finite() or total < 0:
+        return None
+    return total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
-    recalculated_at = now_iso()
-    total_including_vat = Decimal("0")
-    for grv, totals in prepared:
-        update_filter = {"id": grv["id"]}
-        for field in ("status", "updated_at"):
-            if field in grv:
-                update_filter[field] = grv[field]
-        values = {
-            **totals,
-            "totals_recalculated_at": recalculated_at,
-            "totals_recalculated_by": user.get("id", ""),
+
+def _raw_grv_line_is_chemical(line):
+    return str(line.get("category") or "").strip().casefold() == "chemical"
+
+
+@api.post("/grvs/recalculate-totals")
+@api.post("/grvs/recalculate-raw-material-values/preview")
+async def preview_raw_material_grv_value_recalculation(user=Depends(get_current_user)):
+    require_grv_delete_owner(user)
+    company_id = user.get("_active_company_id") or DEFAULT_COMPANY_ID
+    company_db = tenant_database(client, base_db, company_id)
+    preview_items = []
+    manual_review = {}
+
+    def require_manual_review(grv, reason, line_index=None):
+        entry = manual_review.setdefault(grv["id"], {
+            "grv_id": grv["id"],
+            "grv_number": grv.get("grv_number") or grv["id"],
+            "reasons": [],
+        })
+        if reason not in entry["reasons"]:
+            entry["reasons"].append(reason)
+        if line_index is not None:
+            entry.setdefault("line_indices", []).append(line_index)
+
+    async for grv in company_db.grvs.find({}, {"_id": 0}):
+        if (
+            grv.get("purpose") != "raw_material"
+            or grv.get("is_chemical")
+            or not grv.get("id")
+        ):
+            continue
+        official_total_valid = _grv_official_total(grv) is not None
+        if not official_total_valid:
+            require_manual_review(grv, "Missing or invalid Total Including VAT")
+        for line_index, line in enumerate(grv.get("items") or []):
+            if _raw_grv_line_is_chemical(line):
+                continue
+            previous_value = line.get("total_value")
+            try:
+                previous = Decimal(str(previous_value))
+                if not previous.is_finite() or previous < 0:
+                    raise ValueError("Existing Value is missing or invalid")
+                previous = previous.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                new_value = Decimal(str(raw_material_line_total_value(line))).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP,
+                )
+            except (InvalidOperation, OverflowError, TypeError, ValueError) as error:
+                require_manual_review(
+                    grv,
+                    f"Line {line_index + 1}: {error}",
+                    line_index,
+                )
+                continue
+            difference = (new_value - previous).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP,
+            )
+            preview_items.append({
+                "grv_id": grv["id"],
+                "grv_number": grv.get("grv_number") or grv["id"],
+                "line_index": line_index,
+                "product": line.get("product") or "",
+                "size": line.get("size") or "",
+                "unit": line.get("unit") or "",
+                "accepted_quantity": line.get("accepted_quantity", 0),
+                "unit_cost": line.get("unit_cost", 0),
+                "previous_value": float(previous),
+                "new_value": float(new_value),
+                "difference": float(difference),
+                "change_required": difference != 0,
+                "official_total_valid": official_total_valid,
+            })
+
+    return {
+        "company_profile_id": company_id,
+        "items": preview_items,
+        "change_count": sum(item["change_required"] for item in preview_items),
+        "manual_review_grvs": list(manual_review.values()),
+        "inventory_changed": False,
+        "quantities_changed": False,
+        "unit_costs_changed": False,
+        "chemical_grvs_changed": False,
+    }
+
+
+@api.post("/grvs/recalculate-raw-material-values/confirm")
+async def confirm_raw_material_grv_value_recalculation(
+    body: GRVRawValueRecalculationIn,
+    user=Depends(get_current_user),
+):
+    require_grv_delete_owner(user)
+    company_id = user.get("_active_company_id") or DEFAULT_COMPANY_ID
+    if body.company_profile_id and body.company_profile_id != company_id:
+        raise HTTPException(
+            409,
+            "The active company changed after preview; refresh the preview and try again",
+        )
+    company_db = tenant_database(client, base_db, company_id)
+    prepared = {}
+    for request_item in body.items:
+        grv = await company_db.grvs.find_one({"id": request_item.grv_id}, {"_id": 0})
+        if not grv:
+            raise HTTPException(
+                404,
+                f"GRV {request_item.grv_id} not found in the active company; refresh the preview and verify the company profile",
+            )
+        if grv.get("purpose") != "raw_material" or grv.get("is_chemical"):
+            raise HTTPException(409, "Only non-chemical Raw Material GRV values can be recalculated")
+        items = grv.get("items") or []
+        if request_item.line_index >= len(items):
+            raise HTTPException(409, f"GRV {grv.get('grv_number') or grv['id']} changed; preview again")
+        line = items[request_item.line_index]
+        if _raw_grv_line_is_chemical(line):
+            raise HTTPException(409, "Chemical GRV lines cannot be recalculated")
+        try:
+            previous = Decimal(str(line.get("total_value")))
+            if not previous.is_finite() or previous < 0:
+                raise ValueError("Existing Value is missing or invalid")
+            previous = previous.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            expected_previous = Decimal(str(request_item.previous_value)).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP,
+            )
+            new_value = Decimal(str(raw_material_line_total_value(line))).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP,
+            )
+            expected_new = Decimal(str(request_item.new_value)).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP,
+            )
+        except (InvalidOperation, OverflowError, TypeError, ValueError) as error:
+            raise HTTPException(422, str(error)) from error
+        if previous != expected_previous or new_value != expected_new:
+            raise HTTPException(409, f"GRV {grv.get('grv_number') or grv['id']} changed; preview again")
+        if previous == new_value:
+            raise HTTPException(409, "The preview contains no Value changes; preview again")
+
+        entry = prepared.setdefault(grv["id"], {
+            "grv": grv,
+            "items": deepcopy(items),
+            "changes": [],
+        })
+        entry["items"][request_item.line_index]["total_value"] = float(new_value)
+        entry["changes"].append({
+            "line_index": request_item.line_index,
+            "product": line.get("product") or "",
+            "unit": line.get("unit") or "",
+            "accepted_quantity": line.get("accepted_quantity", 0),
+            "unit_cost": line.get("unit_cost", 0),
+            "previous_value": float(previous),
+            "new_value": float(new_value),
+            "difference": float(new_value - previous),
+        })
+
+    changed_at = now_iso()
+    changes_saved = 0
+    manual_review_grvs = []
+    for grv_id, entry in prepared.items():
+        grv = entry["grv"]
+        official_total = _grv_official_total(grv)
+        if official_total is None:
+            manual_review_grvs.append(grv.get("grv_number") or grv_id)
+        audit_entry = {
+            "action": "raw_material_values_recalculated",
+            "by": user.get("email") or user.get("id", ""),
+            "user_id": user.get("id", ""),
+            "at": changed_at,
+            "changes": entry["changes"],
+            "manual_review_required": official_total is None,
         }
-        result = await db.grvs.update_one(update_filter, {"$set": values})
+        old_audit = grv.get("audit")
+        new_audit = (old_audit or []) + [audit_entry]
+        update_filter = {
+            "id": grv_id,
+            "purpose": "raw_material",
+            "is_chemical": {"$ne": True},
+            "items": grv.get("items") or [],
+        }
+        if "audit" in grv:
+            update_filter["audit"] = old_audit
+        else:
+            update_filter["audit"] = {"$exists": False}
+        if "total_including_vat" in grv:
+            update_filter["total_including_vat"] = grv["total_including_vat"]
+        else:
+            update_filter["total_including_vat"] = {"$exists": False}
+        result = await company_db.grvs.update_one(update_filter, {"$set": {
+            "items": entry["items"],
+            "audit": new_audit,
+        }})
         if not result.matched_count:
             raise HTTPException(
                 409,
-                f"GRV {grv.get('grv_number') or grv['id']} changed during recalculation; "
-                "refresh and run it again",
+                f"GRV {grv.get('grv_number') or grv_id} changed during recalculation; preview again",
             )
-        total_including_vat += Decimal(str(totals["total_including_vat"]))
+        changes_saved += len(entry["changes"])
+        audit_company_token = active_company_id.set(company_id)
+        try:
+            await log_audit(
+                "grv", grv_id, "raw_material_values_recalculated", user,
+                before={"items": grv.get("items") or []},
+                after={"changes": entry["changes"]},
+                reason="Recalculated non-chemical Raw Material Value from Accepted Quantity × Unit Cost",
+            )
+        finally:
+            active_company_id.reset(audit_company_token)
 
-    summary = {
+    return {
+        "recalculated_lines": changes_saved,
         "recalculated_grvs": len(prepared),
-        "total_including_vat": r2(total_including_vat),
+        "manual_review_grvs": manual_review_grvs,
         "inventory_changed": False,
-        "statuses_changed": False,
+        "quantities_changed": False,
+        "unit_costs_changed": False,
+        "chemical_grvs_changed": False,
     }
-    await log_audit(
-        "grv", "all", "totals_recalculated", user,
-        after=summary,
-        reason="Recalculated accepted subtotal, freight, VAT, and total including VAT",
-    )
-    return summary
 
 
 @api.post("/grvs/correct-prices-by-1000")
@@ -17696,7 +17792,13 @@ async def correct_grv_prices_by_1000(
         if grv.get("price_scale_correction"):
             raise HTTPException(409, f"GRV {grv.get('grv_number') or grv['id']} was already corrected")
 
-        current_total = D(grv_accepted_value(grv))
+        official_total = grv_accepted_value(grv)
+        if official_total is None:
+            raise HTTPException(
+                409,
+                f"GRV {grv.get('grv_number') or grv['id']} has no valid Total Including VAT and requires manual review",
+            )
+        current_total = D(official_total)
         expected_total = D(request_item.expected_total).quantize(Decimal("0.01"))
         if r2(current_total) != r2(expected_total):
             raise HTTPException(
@@ -18421,29 +18523,112 @@ GRV_CONFIRMED_STATUSES = ("completed", "partially_received", "discrepancy")
 
 
 def grv_accepted_value(grv):
-    saved_total = grv.get("total_including_vat")
-    if saved_total is not None:
-        try:
-            saved_total = Decimal(str(saved_total))
-        except (InvalidOperation, TypeError, ValueError):
-            saved_total = None
-        if saved_total is not None and saved_total.is_finite():
-            return r2(saved_total)
+    official_total = _grv_official_total(grv)
+    return r2(official_total) if official_total is not None else None
 
-    accepted_subtotal = D(dsum(
-        grv_line_total_value(line) for line in grv.get("items", [])
-    ))
-    freight = D(grv.get("freight_cost", 0))
-    vat_rate = D(grv.get("vat_rate", 0))
-    taxable_subtotal = accepted_subtotal + freight
-    return r2(taxable_subtotal + taxable_subtotal * vat_rate / D(100))
+
+def financial_stock_zone_value(stock_rows, prices, zone=2):
+    company_id = active_company_id.get() or DEFAULT_COMPANY_ID
+    price_zone = zone if uses_price_zones(company_id) else 1
+
+    def normalize_label(value):
+        return " ".join(str(value or "").strip().split()).casefold()
+
+    prices_by_key = {}
+    for price in prices:
+        try:
+            configured_zone = int(price.get("zone", 1) or 1)
+        except (TypeError, ValueError):
+            continue
+        if (
+            configured_zone != price_zone
+            or not price.get("active")
+            or not price.get("confirmed")
+            or price.get("price") is None
+        ):
+            continue
+        key = (
+            normalize_label(price.get("category")),
+            normalize_label(price.get("size")),
+        )
+        prices_by_key.setdefault(key, price)
+
+    stock_aliases = {
+        "ribbon black": "ribbon black",
+        "ribbon balck": "ribbon black",
+        "black": "ribbon black",
+        "ribbon pink": "ribbon pink",
+        "ribbon": "ribbon pink",
+    }
+    canonical_stock = {}
+    for stock in stock_rows:
+        product = normalize_label(stock.get("product"))
+        identity = (
+            stock_aliases.get(product, product),
+            normalize_label(stock.get("size")),
+        )
+        current = canonical_stock.get(identity)
+        if (
+            current is None
+            or str(stock.get("created_at") or "") > str(current.get("created_at") or "")
+        ):
+            canonical_stock[identity] = stock
+
+    total = Decimal("0")
+    unpriced_count = 0
+    for stock in canonical_stock.values():
+        quantity = D(stock.get("current", 0))
+        if quantity == 0:
+            continue
+        product = stock.get("product")
+        if product == "Simple":
+            category = "Simple" if uses_unified_price_list(company_id) else "Standard"
+        elif product == "Candy":
+            category = "Ribbon Black"
+        else:
+            category = product
+        price = prices_by_key.get(
+            (normalize_label(category), normalize_label(stock.get("size")))
+        )
+        if price is None:
+            unpriced_count += 1
+            continue
+        total += quantity * D(price.get("price", 0))
+    return {
+        "value": r2(total),
+        "unpriced_count": unpriced_count,
+        "zone": price_zone,
+        "status": "incomplete" if unpriced_count else "available",
+    }
+
+
+def financial_chemical_inventory_value(inventory_rows):
+    unvalued_count = 0
+    for item in inventory_rows:
+        available = (
+            D(item.get("capacity", 0)) * D(item.get("count", 0))
+            - D(item.get("quantity_used", 0))
+        )
+        if available > 0:
+            unvalued_count += 1
+    return {
+        "value": None if unvalued_count else Decimal("0.00"),
+        "unvalued_count": unvalued_count,
+        "status": "not_configured" if unvalued_count else "available",
+    }
 
 
 def build_financial_report(start, end, mode, *, invoices, payments, linked_payments,
                            expenses, vehicle_records, buyings, grvs, invoice_movements,
                            payment_invoices=None, salary_rows=(), vehicles_by_id=None,
                            all_outstanding_invoices=None, all_outstanding_payments=None,
-                           all_outstanding_customer_balances=None):
+                           all_outstanding_customer_balances=None,
+                           stock_value_zone2=Decimal("0"),
+                           stock_value_zone2_unpriced_count=0,
+                           stock_value_zone2_status="available",
+                           chemical_stock_value=Decimal("0"),
+                           chemical_stock_value_unvalued_count=0,
+                           chemical_stock_value_status="available"):
     invoices = unique_financial_records(invoices)
     payments = unique_financial_records(payments)
     linked_payments = unique_financial_records(linked_payments)
@@ -18466,7 +18651,6 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
     issued_invoices = [
         invoice for invoice in invoices
         if not invoice.get("archived")
-        and invoice.get("invoice_type") != "express"
         and invoice.get("status") not in ("draft", "void")
         and invoice.get("number")
     ]
@@ -18648,16 +18832,30 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
         if not buying.get("voided") and not buying.get("archived")
     ]
     grv_rows = []
+    grv_manual_review_rows = []
     for grv in grvs:
         if grv.get("status") not in GRV_CONFIRMED_STATUSES:
             continue
         amount = grv_accepted_value(grv)
+        if amount is None:
+            grv_manual_review_rows.append({
+                "id": grv.get("id"),
+                "date": grv.get("received_date") or grv.get("date") or "",
+                "grv_number": grv.get("grv_number") or "",
+                "supplier": grv.get("supplier_name") or "",
+                "amount": None,
+                "manual_review_required": True,
+                "reason": "Missing or invalid Total Including VAT",
+                "source_record": grv,
+            })
+            continue
         grv_rows.append(_financial_transaction(
             grv, "GRV · Inventory received", amount,
             description=grv.get("grv_number") or "",
             supplier=grv.get("supplier_name") or "",
             reference=grv.get("delivery_note_number") or grv.get("purchase_order_reference") or "",
         ) | {"grv_number": grv.get("grv_number", ""),
+             "manual_review_required": False,
              "status": grv.get("status"), "items": grv.get("items") or []})
     salary_rows = [
         {
@@ -18846,8 +19044,34 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
     )
     cogs_complete = not unavailable_rows
     gross_profit = r2(D(revenue) - D(cogs_total)) if cogs_complete else None
-    final_profit = cash_result
-    profit_status = "Payments received less recorded expenses, Buyings, calculated salaries, and accepted GRV costs."
+    stock_value_available = (
+        stock_value_zone2 is not None
+        and stock_value_zone2_status == "available"
+        and stock_value_zone2_unpriced_count == 0
+    )
+    final_profit = (
+        r2(
+            D(revenue) + D(pending_total) + D(stock_value_zone2)
+            - D(expense_total) - D(buying_total) - D(salary_total) - D(grv_total)
+        )
+        if stock_value_available
+        else None
+    )
+    profit_margin = (
+        r2(D(final_profit) / D(revenue) * Decimal("100"))
+        if final_profit is not None and D(revenue) > 0
+        else None
+    )
+    if final_profit is None:
+        profit_status = (
+            "Unavailable until Zone 2 stock is fully valued with confirmed active prices "
+            "and the user has permission to view stock values."
+        )
+    else:
+        profit_status = (
+            "Sales + outstanding BLN + current Zone 2 stock value, less recorded expenses, "
+            "Buyings, calculated salaries, and accepted GRV costs."
+        )
 
     daily = {}
     for offset in range((end - start).days + 1):
@@ -18891,22 +19115,38 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
             "buying_count": len(buying_rows), "buyings": buying_total,
             "expense_count": len(expense_rows), "expenses": expense_total,
             "grv_count": len(grv_rows), "grv": grv_total,
+            "grv_manual_review_count": len(grv_manual_review_rows),
             "salary_count": len(salary_rows), "salaries": salary_total,
             "cash_result": cash_result,
+            "stock_value_zone2": (
+                r2(stock_value_zone2) if stock_value_zone2 is not None else None
+            ),
+            "stock_value_zone2_unpriced_count": stock_value_zone2_unpriced_count,
+            "stock_value_zone2_status": stock_value_zone2_status,
+            "chemical_stock_value": (
+                r2(chemical_stock_value) if chemical_stock_value is not None else None
+            ),
+            "chemical_stock_value_unvalued_count": chemical_stock_value_unvalued_count,
+            "chemical_stock_value_status": chemical_stock_value_status,
+            "profit_margin": profit_margin,
             "final_profit": final_profit, "profit_status": profit_status,
             "historical_cost_unavailable_count": len(unavailable_rows),
         },
         "accounting_notes": [
-            "Buyings and confirmed GRVs are deducted separately as stock purchases, not included in recorded operating expenses.",
-            "This payments-based estimate does not also deduct COGS, so inventory purchases are not counted twice.",
-            "Company profit is based on payments received minus recorded expenses, Buyings, calculated gross salaries, and accepted GRV costs.",
-            "Only issued, non-void invoices count as sales; payments are reported by payment date and are not added to sales revenue.",
+            "Estimated profit = issued invoice Sales + current outstanding BLN + current Zone 2 stock value − recorded expenses − Buyings − calculated salaries − accepted GRV costs.",
+            "Sales include both standard and Express Website invoices; opening balances are excluded from Sales and included in outstanding BLN when still due.",
+            "Zone 2 stock value uses current ledger quantities and active, confirmed prices for the selected company. It is not a historical period-end valuation.",
+            "Profit margin is estimated profit divided by issued invoice Sales; it is unavailable when Sales are zero or the Zone 2 valuation is incomplete.",
+            "Chemical inventory value is reported separately in ZAR and is not included in estimated profit. No verified Chemical unit-cost basis is configured.",
+            "Payments are reported separately and are not added to invoice Sales; verified historical COGS is informational and is not deducted again.",
+            "Confirmed GRVs without a valid Total Including VAT are excluded from monetary totals and listed for manual review; no amount is derived from line Value.",
         ],
         "transactions": {
             "invoices": invoice_rows, "payments": payment_rows,
             "pending_payments": pending_rows, "cogs": cogs_rows,
             "historical_cost_unavailable": unavailable_rows,
             "expenses": expense_rows, "buyings": buying_rows, "grvs": grv_rows,
+            "grvs_manual_review": grv_manual_review_rows,
             "salaries": salary_rows,
         },
         "diesel_usage": diesel_usage,
@@ -18925,7 +19165,66 @@ async def get_financial_report(
     report_company_id = financial_report_company(user, company_id)
     company_context = active_company_id.set(report_company_id)
 
-    async def load_period(period_start, period_end, include_company_outstanding=False):
+    stock_value = {
+        "value": None,
+        "unpriced_count": 0,
+        "status": "restricted",
+    }
+    chemical_value = {
+        "value": None,
+        "unvalued_count": 0,
+        "status": "restricted",
+    }
+
+    async def load_inventory_values():
+        if not can_view_stock_costs(user):
+            return stock_value, chemical_value
+        stock_rows, prices, chemical_rows = await asyncio.gather(
+            listall("stock"),
+            listall("prices"),
+            listall("chemical_inventory"),
+        )
+        stock_ids = [row["id"] for row in stock_rows if row.get("id")]
+        movement_totals = await stock_movement_totals_by_stock_id(stock_ids)
+        current_stock_rows = [
+            {
+                **row,
+                "current": r2(
+                    D(row.get("opening", 0))
+                    + movement_totals.get(row.get("id"), Decimal("0"))
+                ),
+            }
+            for row in stock_rows
+        ]
+        return (
+            financial_stock_zone_value(current_stock_rows, prices, zone=2),
+            financial_chemical_inventory_value(chemical_rows),
+        )
+
+    async def load_company_outstanding():
+        invoices = await db.invoices.find(
+            {
+                "archived": {"$ne": True},
+                "status": {"$nin": ["draft", "void"]},
+                "number": {"$exists": True, "$nin": [None, ""]},
+            },
+            {"_id": 0},
+        ).to_list(None)
+        invoice_ids = [invoice["id"] for invoice in invoices if invoice.get("id")]
+        payments = await db.payments.find(
+            {
+                "invoice_id": {"$in": invoice_ids},
+                "archived": {"$ne": True},
+            },
+            {"_id": 0},
+        ).to_list(None) if invoice_ids else []
+        customers = await db.customers.find(
+            {"other_balance": {"$gt": 0}},
+            {"_id": 0, "id": 1, "name": 1, "other_balance": 1, "other_balance_express": 1},
+        ).to_list(None)
+        return invoices, payments, customers
+
+    async def load_period(period_start, period_end, outstanding_snapshot):
         invoices, payments, expenses, vehicle_records, buyings, grvs, salary_data = await asyncio.gather(
             financial_period_records("invoices", period_start, period_end, conditions={"archived": {"$ne": True}}),
             financial_period_records("payments", period_start, period_end, conditions={"archived": {"$ne": True}}),
@@ -18945,33 +19244,11 @@ async def get_financial_report(
             {"_id": 0, "id": 1, "name": 1},
         ).to_list(len(vehicle_ids)) if vehicle_ids else []
         vehicles_by_id = {vehicle["id"]: vehicle.get("name") or "Unassigned vehicle" for vehicle in vehicle_rows}
-        all_outstanding_invoices = None
-        all_outstanding_payments = None
-        if include_company_outstanding:
-            all_outstanding_invoices = await db.invoices.find(
-                {
-                    "archived": {"$ne": True},
-                    "status": {"$nin": ["draft", "void"]},
-                    "number": {"$exists": True, "$nin": [None, ""]},
-                },
-                {"_id": 0},
-            ).to_list(None)
-            all_invoice_ids = [
-                invoice["id"] for invoice in all_outstanding_invoices if invoice.get("id")
-            ]
-            all_outstanding_payments = await db.payments.find(
-                {
-                    "invoice_id": {"$in": all_invoice_ids},
-                    "archived": {"$ne": True},
-                },
-                {"_id": 0},
-            ).to_list(None) if all_invoice_ids else []
-            all_outstanding_customer_balances = await db.customers.find(
-                {"other_balance": {"$gt": 0}},
-                {"_id": 0, "id": 1, "name": 1, "other_balance": 1, "other_balance_express": 1},
-            ).to_list(None)
-        else:
-            all_outstanding_customer_balances = None
+        (
+            all_outstanding_invoices,
+            all_outstanding_payments,
+            all_outstanding_customer_balances,
+        ) = outstanding_snapshot
         invoice_ids = [invoice["id"] for invoice in invoices if invoice.get("id")]
         payment_invoice_ids = list({
             payment["invoice_id"]
@@ -19002,12 +19279,20 @@ async def get_financial_report(
             all_outstanding_invoices=all_outstanding_invoices,
             all_outstanding_payments=all_outstanding_payments,
             all_outstanding_customer_balances=all_outstanding_customer_balances,
+            stock_value_zone2=stock_value["value"],
+            stock_value_zone2_unpriced_count=stock_value["unpriced_count"],
+            stock_value_zone2_status=stock_value["status"],
+            chemical_stock_value=chemical_value["value"],
+            chemical_stock_value_unvalued_count=chemical_value["unvalued_count"],
+            chemical_stock_value_status=chemical_value["status"],
         )
 
     try:
-        report = await load_period(start, end, include_company_outstanding=True)
+        stock_value, chemical_value = await load_inventory_values()
+        outstanding_snapshot = await load_company_outstanding()
+        report = await load_period(start, end, outstanding_snapshot)
         previous_start, previous_end = financial_previous_period_range(period, start, end)
-        previous = await load_period(previous_start, previous_end)
+        previous = await load_period(previous_start, previous_end, outstanding_snapshot)
     finally:
         active_company_id.reset(company_context)
     report["period"] = period
@@ -19270,17 +19555,20 @@ def profit_from_records(since, until=None, *, payments, expenses, vehicle_record
         for buying in unique_financial_records(buyings)
         if not buying.get("voided") and not buying.get("archived") and in_period(buying)
     )
-    grv_total = dsum(
-        grv_accepted_value(grv)
-        for grv in unique_financial_records(grvs)
+    confirmed_grvs = [
+        grv for grv in unique_financial_records(grvs)
         if grv.get("status") in GRV_CONFIRMED_STATUSES
         and in_period({**grv, "date": grv.get("received_date") or grv.get("date")})
-    )
+    ]
+    grv_values = [grv_accepted_value(grv) for grv in confirmed_grvs]
+    grv_total = dsum(value for value in grv_values if value is not None)
+    grv_manual_review_count = sum(value is None for value in grv_values)
     return {
         "revenue": revenue,
         "expenses": expense_total,
         "buyings": buying_total,
         "grv_expenses": grv_total,
+        "grv_manual_review_count": grv_manual_review_count,
         "salaries": r2(salaries),
         "profit": r2(D(revenue) - D(expense_total) - D(buying_total) - D(grv_total) - D(salaries)),
         "label": "Estimated result — payments received minus recorded expenses, buyings, salaries and GRV costs",
