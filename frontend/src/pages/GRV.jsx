@@ -25,6 +25,7 @@ const DELETABLE_GRV_STATUSES = new Set([
   "draft", "pending_inspection", "cancelled",
   "completed", "partially_received", "discrepancy", "reversing",
 ]);
+const CORRECTABLE_GRV_STATUSES = new Set(["completed", "partially_received", "discrepancy"]);
 const STATUS_STYLE = {
   draft: "bg-slate-100 text-slate-600 border-slate-200",
   pending_inspection: "bg-blue-50 text-blue-700 border-blue-200",
@@ -270,6 +271,7 @@ export default function GRV() {
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [recalculatingTotals, setRecalculatingTotals] = useState(false);
+  const [correctingPrices, setCorrectingPrices] = useState(false);
   const [selectedGRVIds, setSelectedGRVIds] = useState([]);
   const [saving, setSaving] = useState(false);
   const [workingId, setWorkingId] = useState("");
@@ -374,6 +376,12 @@ export default function GRV() {
   const selectableGRVs = useMemo(
     () => (records || []).filter((grv) => DELETABLE_GRV_STATUSES.has(grv.status)),
     [records],
+  );
+  const selectedCorrectableGRVs = useMemo(
+    () => (records || []).filter((grv) => (
+      selectedGRVIds.includes(grv.id) && CORRECTABLE_GRV_STATUSES.has(grv.status)
+    )),
+    [records, selectedGRVIds],
   );
   const allVisibleGRVsSelected = selectableGRVs.length > 0
     && selectableGRVs.every((grv) => selectedGRVIds.includes(grv.id));
@@ -605,6 +613,35 @@ export default function GRV() {
       toast.error(`Could not recalculate GRV totals: ${apiError(error)}`);
     } finally {
       setRecalculatingTotals(false);
+    }
+  };
+
+  const correctSelectedGRVPrices = async () => {
+    if (!selectedCorrectableGRVs.length || correctingPrices) return;
+    const preview = selectedCorrectableGRVs.map((grv) => (
+      `${grv.grv_number}: ${fmtMoney(savedGrvTotals(grv).total)} → ${fmtMoney(savedGrvTotals(grv).total / 1000)}`
+    )).join("\n");
+    const confirmed = window.confirm(
+      `Correct ${selectedCorrectableGRVs.length} selected confirmed GRV(s) by dividing unit costs, freight and totals by 1,000?\n\n${preview}\n\nThis updates GRV financial values only. It does not change stock, stock movements, purchase orders or GRV statuses. Each GRV can only be corrected once.`,
+    );
+    if (!confirmed) return;
+    setCorrectingPrices(true);
+    try {
+      const result = await api.post("/grvs/correct-prices-by-1000", {
+        items: selectedCorrectableGRVs.map((grv) => ({
+          id: grv.id,
+          expected_total: savedGrvTotals(grv).total,
+        })),
+      });
+      setSelectedGRVIds([]);
+      toast.success(
+        `${result.corrected_grvs} GRV${result.corrected_grvs === 1 ? "" : "s"} corrected. GRV totals now ${fmtMoney(result.total_including_vat)}; stock and statuses were not changed.`,
+      );
+      await refresh();
+    } catch (error) {
+      toast.error(`Could not correct GRV prices: ${apiError(error)}`);
+    } finally {
+      setCorrectingPrices(false);
     }
   };
 
@@ -850,10 +887,21 @@ export default function GRV() {
             <p className="text-xs text-slate-500">Accepted GRV value including VAT in this view: {fmtMoney(totalValue)}</p>
           </div>
           <div className="flex items-center gap-3">
+            {canDeleteGRVs && selectedCorrectableGRVs.length > 0 && <Btn
+              variant="outline"
+              onClick={correctSelectedGRVPrices}
+              disabled={correctingPrices || deleteBusy || recalculatingTotals}
+              data-testid="grv-correct-prices-by-1000"
+            >
+              {correctingPrices
+                ? <LoaderCircle size={15} className="animate-spin" />
+                : <RefreshCw size={15} />}
+              {correctingPrices ? "Correcting prices..." : `Correct selected prices ÷1,000 (${selectedCorrectableGRVs.length})`}
+            </Btn>}
             {canDeleteGRVs && <Btn
               variant="outline"
               onClick={recalculateAllGRVTotals}
-              disabled={recalculatingTotals || deleteBusy || records === null}
+              disabled={recalculatingTotals || deleteBusy || correctingPrices || records === null}
               data-testid="grv-recalculate-totals"
             >
               {recalculatingTotals
@@ -864,7 +912,7 @@ export default function GRV() {
             {canDeleteGRVs && selectedGRVIds.length > 0 && <Btn
               variant="danger"
               onClick={deleteSelectedGRVs}
-              disabled={deleteBusy}
+              disabled={deleteBusy || correctingPrices}
               data-testid="grv-bulk-delete"
             >
               <Trash2 size={15} /> {deleteBusy ? "Deleting..." : `Delete selected permanently (${selectedGRVIds.length})`}
@@ -886,9 +934,9 @@ export default function GRV() {
                 {canDeleteGRVs && <th className="px-3 py-3 text-center">
                   <input
                     type="checkbox"
-                    aria-label="Select all deletable GRVs"
+                    aria-label="Select all GRVs for bulk actions"
                     checked={allVisibleGRVsSelected}
-                    disabled={!selectableGRVs.length || deleteBusy}
+                    disabled={!selectableGRVs.length || deleteBusy || correctingPrices}
                     onChange={(event) => {
                       const visibleIds = new Set(selectableGRVs.map((grv) => grv.id));
                       setSelectedGRVIds((current) => event.target.checked
@@ -912,9 +960,9 @@ export default function GRV() {
                     {canDeleteGRVs && <td className="px-3 py-3 text-center">
                       {DELETABLE_GRV_STATUSES.has(grv.status) && <input
                         type="checkbox"
-                        aria-label={`Select ${grv.grv_number} for deletion`}
+                        aria-label={`Select ${grv.grv_number} for bulk actions`}
                         checked={selectedGRVIds.includes(grv.id)}
-                        disabled={deleteBusy}
+                        disabled={deleteBusy || correctingPrices}
                         onChange={(event) => setSelectedGRVIds((current) => event.target.checked
                           ? [...new Set([...current, grv.id])]
                           : current.filter((id) => id !== grv.id))}

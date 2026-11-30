@@ -9,7 +9,7 @@ import { useAuth } from "@/context/AuthContext";
 import { companyProfileName, usesFreeformInvoiceItems, usesPriceZones } from "@/lib/company";
 import { resolveWhatsAppPhone } from "@/lib/whatsappPhone.mjs";
 import { InvoiceDocument } from "@/components/InvoiceDocument";
-import { elementToPdf, elementsToPdf, printElements } from "@/lib/pdf";
+import { elementToPdf, printElements } from "@/lib/pdf";
 
 const receivedInvoicesSeenKey = (companyId) => `received-invoices-seen:${companyId || "default"}`;
 const receivedInvoicesNotifiedKey = (companyId) => `received-invoices-notified:${companyId || "default"}`;
@@ -70,6 +70,7 @@ export default function InvoiceList({ express = false }) {
   const [printPreviewOpen, setPrintPreviewOpen] = useState(false);
   const [batchPrintResult, setBatchPrintResult] = useState(null);
   const [batchDownloadBusy, setBatchDownloadBusy] = useState(false);
+  const [batchPdfDownload, setBatchPdfDownload] = useState(null);
   const [viewOpen, setViewOpen] = useState(false);
   const [viewLoading, setViewLoading] = useState(false);
   const [viewInvoice, setViewInvoice] = useState(null);
@@ -88,6 +89,9 @@ export default function InvoiceList({ express = false }) {
   const pdfBusyRef = useRef(false);
   const pdfDownloadStartedRef = useRef("");
   const batchPrintRefs = useRef(new Map());
+  const batchPdfRefs = useRef(new Map());
+  const batchPdfDownloadIdRef = useRef(0);
+  const batchPdfDownloadStartedRef = useRef(0);
   const listPath = express ? "/express-invoices" : "/invoices";
 
   useEffect(() => {
@@ -489,6 +493,32 @@ export default function InvoiceList({ express = false }) {
   const togglePrintSelection = (id) => setPrintSel((selected) => (
     selected.includes(id) ? selected.filter((item) => item !== id) : [...selected, id]
   ));
+  const loadInvoiceDocuments = async (invoiceIds) => {
+    const [settings, printTemplate] = await Promise.all([
+      api.get("/settings"),
+      api.getUncached("/print-templates"),
+    ]);
+    const results = await Promise.all(invoiceIds.map(async (invoiceId) => {
+      try {
+        const invoice = await api.get(`/invoices/${invoiceId}`);
+        let customer = {
+          phone: invoice.customer_phone || "",
+          city: invoice.customer_city || "",
+          address: invoice.customer_address || "",
+        };
+        if (invoice.customer_id && !invoice.customer_deleted) {
+          customer = { ...customer, ...await api.getUncached(`/customers/${invoice.customer_id}`) };
+        }
+        return { invoice, customer, settings, printTemplate };
+      } catch (error) {
+        return { failure: { id: invoiceId, error: apiError(error) } };
+      }
+    }));
+    return {
+      documents: results.filter((result) => !result.failure),
+      failures: results.filter((result) => result.failure).map((result) => result.failure),
+    };
+  };
   const prepareBatchPrint = async () => {
     if (!printSel.length || printPreviewLoading) return;
     setPrintPreviewLoading(true);
@@ -497,28 +527,7 @@ export default function InvoiceList({ express = false }) {
     setBatchPrintResult(null);
     batchPrintRefs.current.clear();
     try {
-      const [settings, printTemplate] = await Promise.all([
-        api.get("/settings"),
-        api.getUncached("/print-templates"),
-      ]);
-      const results = await Promise.all(printSel.map(async (invoiceId) => {
-        try {
-          const invoice = await api.get(`/invoices/${invoiceId}`);
-          let customer = {
-            phone: invoice.customer_phone || "",
-            city: invoice.customer_city || "",
-            address: invoice.customer_address || "",
-          };
-          if (invoice.customer_id && !invoice.customer_deleted) {
-            customer = { ...customer, ...await api.getUncached(`/customers/${invoice.customer_id}`) };
-          }
-          return { invoice, customer, settings, printTemplate };
-        } catch (error) {
-          return { failure: { id: invoiceId, error: apiError(error) } };
-        }
-      }));
-      const documents = results.filter((result) => !result.failure);
-      const failures = results.filter((result) => result.failure).map((result) => result.failure);
+      const { documents, failures } = await loadInvoiceDocuments(printSel);
       setPrintPreview(documents);
       setPrintPreviewFailures(failures);
       setBatchPrintResult({ printed: 0, failed: failures.length });
@@ -530,36 +539,77 @@ export default function InvoiceList({ express = false }) {
     }
   };
   const downloadSelectedInvoices = async () => {
-    if (!printPreview.length || batchDownloadBusy) return;
+    if (!printSel.length || batchDownloadBusy || printPreviewLoading) return;
     setBatchDownloadBusy(true);
-    const readyDocuments = printPreview
-      .map((document, index) => ({
-        document,
-        element: batchPrintRefs.current.get(index),
-      }))
-      .filter((item) => item.element);
-
+    let downloadQueued = false;
     try {
-      if (!readyDocuments.length) {
-        toast.error("No selected invoices are ready to download.");
+      const { documents, failures } = await loadInvoiceDocuments(printSel);
+      if (!documents.length) {
+        const failureText = failures.map(({ id, error }) => `${id}: ${error}`).join("; ");
+        toast.error(failureText
+          ? `Could not prepare any selected invoices: ${failureText}`
+          : "No selected invoices are ready to download.");
         return;
       }
-
-      await elementsToPdf(
-        readyDocuments.map((item) => item.element),
-        "Selected-Invoices.pdf",
-      );
-
-      const failed = printPreview.length - readyDocuments.length;
-      toast.success(
-        `Downloaded ${readyDocuments.length} invoice(s) in one PDF${failed ? `; ${failed} could not be included` : ""}.`,
-      );
+      batchPdfRefs.current.clear();
+      batchPdfDownloadStartedRef.current = 0;
+      batchPdfDownloadIdRef.current += 1;
+      setBatchPdfDownload({
+        id: batchPdfDownloadIdRef.current,
+        documents,
+        failures,
+      });
+      downloadQueued = true;
     } catch (error) {
       toast.error(`Could not download the selected invoices: ${apiError(error)}`);
     } finally {
-      setBatchDownloadBusy(false);
+      if (!downloadQueued) setBatchDownloadBusy(false);
     }
   };
+  useEffect(() => {
+    if (!batchPdfDownload || batchPdfDownloadStartedRef.current === batchPdfDownload.id) return;
+    batchPdfDownloadStartedRef.current = batchPdfDownload.id;
+    const download = async () => {
+      let downloaded = 0;
+      const failures = [...batchPdfDownload.failures];
+      for (let index = 0; index < batchPdfDownload.documents.length; index += 1) {
+        const document = batchPdfDownload.documents[index];
+        const element = batchPdfRefs.current.get(index);
+        const { invoice } = document;
+        if (!element) {
+          failures.push({ id: invoice.number || invoice.id, error: "PDF document was not rendered." });
+          continue;
+        }
+        const filename = `${documentFilename(
+          "Invoice",
+          invoice.customer_name || "Customer",
+          invoice.number || "Draft",
+        )}.pdf`;
+        try {
+          await elementToPdf(element, filename);
+          downloaded += 1;
+        } catch (error) {
+          failures.push({
+            id: invoice.number || invoice.id,
+            error: error.message || "PDF generation failed",
+          });
+        }
+      }
+
+      if (failures.length) {
+        toast.error(
+          `Downloaded ${downloaded} separate PDF(s); ${failures.length} invoice(s) failed: ${
+            failures.map(({ id, error }) => `${id}: ${error}`).join("; ")
+          }`,
+        );
+      } else {
+        toast.success(`Downloaded ${downloaded} separate invoice PDFs.`);
+      }
+      setBatchPdfDownload(null);
+      setBatchDownloadBusy(false);
+    };
+    download();
+  }, [batchPdfDownload]);
 
   const printSelectedInvoices = () => {
     if (!printPreview.length) return;
@@ -840,8 +890,8 @@ export default function InvoiceList({ express = false }) {
       {printSel.length > 0 && <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50 px-4 py-2" data-testid="batch-print-bar">
         <span className="text-sm font-semibold text-blue-900">{printSel.length} invoice(s) selected</span>
         <div className="flex flex-wrap gap-2">
-          <Btn variant="outline" onClick={prepareBatchPrint} disabled={printPreviewLoading || batchDownloadBusy} data-testid="download-selected-invoices">
-            <Download size={15} /> {printPreviewLoading ? "Preparing preview..." : batchDownloadBusy ? "Downloading..." : "Download Selected"}
+          <Btn variant="outline" onClick={downloadSelectedInvoices} disabled={printPreviewLoading || batchDownloadBusy} data-testid="download-selected-invoices">
+            <Download size={15} /> {printPreviewLoading ? "Preparing invoices..." : batchDownloadBusy ? "Downloading..." : "Download PDFs separately"}
           </Btn>
           <Btn onClick={prepareBatchPrint} disabled={printPreviewLoading || batchDownloadBusy} data-testid="print-selected-invoices">
             <Printer size={15} /> {printPreviewLoading ? "Preparing preview..." : "Print Selected"}
@@ -1221,7 +1271,7 @@ export default function InvoiceList({ express = false }) {
         wide
       >
         <div className="space-y-4">
-          <p className="text-sm text-slate-600">Review all documents before opening the browser print dialog. Cancel here to leave every invoice unchanged.</p>
+          <p className="text-sm text-slate-600">Review the selected invoices before opening one browser print dialog for the batch. Cancel here to leave every invoice unchanged.</p>
           {batchPrintResult && <p className="rounded-md border border-blue-200 bg-blue-50 p-3 text-sm font-semibold text-blue-900" role="status" data-testid="batch-print-result">
             Sent to print dialog: {batchPrintResult.printed} · Failed: {batchPrintResult.failed}
           </p>}
@@ -1261,9 +1311,6 @@ export default function InvoiceList({ express = false }) {
           </div>
           <div className="flex flex-wrap justify-end gap-2">
             <Btn variant="outline" onClick={() => setPrintPreviewOpen(false)}>Close</Btn>
-            <Btn variant="outline" onClick={downloadSelectedInvoices} disabled={!printPreview.length || batchDownloadBusy} data-testid="confirm-download-selected">
-              <Download size={15} /> {batchDownloadBusy ? "Downloading..." : "Download Selected"}
-            </Btn>
             <Btn onClick={printSelectedInvoices} disabled={!printPreview.length} data-testid="confirm-print-selected">
               <Printer size={15} /> Print Selected
             </Btn>
@@ -1288,6 +1335,31 @@ export default function InvoiceList({ express = false }) {
           showCustomerBalance={pdfDownload.invoice.include_previous_balance !== false
             && pdfDownload.invoice.customer_balance_before_invoice != null}
         />
+      </div>}
+      {batchPdfDownload && <div className="invoice-pdf-renderer" aria-hidden="true">
+        {batchPdfDownload.documents.map((document, index) => (
+          <InvoiceDocument
+            key={`${batchPdfDownload.id}-${document.invoice.id}`}
+            ref={(element) => {
+              if (element) batchPdfRefs.current.set(index, element);
+              else batchPdfRefs.current.delete(index);
+            }}
+            inv={document.invoice}
+            totals={{
+              subtotal: Number(document.invoice.subtotal) || 0,
+              tax: Number(document.invoice.tax_amount) || 0,
+              total: Number(document.invoice.total) || 0,
+              outstanding: Number(document.invoice.outstanding) || 0,
+            }}
+            customer={document.customer}
+            settings={document.settings}
+            printTemplate={document.printTemplate}
+            previousInvoices={document.invoice.previous_invoices_pending || []}
+            customerBalanceBeforeInvoice={Number(document.invoice.customer_balance_before_invoice) || 0}
+            showCustomerBalance={document.invoice.include_previous_balance !== false
+              && document.invoice.customer_balance_before_invoice != null}
+          />
+        ))}
       </div>}
     </div>
   );

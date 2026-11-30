@@ -15134,6 +15134,20 @@ class GRVDeleteIn(BaseModel):
 class GRVBulkDeleteIn(BaseModel):
     ids: List[str] = Field(min_length=1, max_length=500)
 
+class GRVPriceCorrectionItemIn(BaseModel):
+    id: str = Field(min_length=1)
+    expected_total: float = Field(ge=1_000_000, allow_inf_nan=False)
+
+class GRVPriceCorrectionIn(BaseModel):
+    items: List[GRVPriceCorrectionItemIn] = Field(min_length=1, max_length=20)
+
+    @model_validator(mode="after")
+    def correction_ids_are_unique(self):
+        ids = [item.id for item in self.items]
+        if len(set(ids)) != len(ids):
+            raise ValueError("Each GRV can only be corrected once per request")
+        return self
+
 class MonthlyBusinessPurchaseIn(BaseModel):
     name: str
     supplier_name: Optional[str] = ""
@@ -16912,6 +16926,108 @@ async def recalculate_all_grv_totals(user=Depends(get_current_user)):
         reason="Recalculated accepted subtotal, freight, VAT, and total including VAT",
     )
     return summary
+
+
+@api.post("/grvs/correct-prices-by-1000")
+async def correct_grv_prices_by_1000(
+    body: GRVPriceCorrectionIn,
+    user=Depends(get_current_user),
+):
+    require_grv_delete_owner(user)
+    eligible_statuses = {"completed", "partially_received", "discrepancy"}
+    prepared = []
+    for request_item in body.items:
+        grv = await db.grvs.find_one({"id": request_item.id}, {"_id": 0})
+        if not grv:
+            raise HTTPException(404, f"GRV {request_item.id} not found")
+        if grv.get("status") not in eligible_statuses:
+            raise HTTPException(409, f"GRV {grv.get('grv_number') or grv['id']} is not confirmed")
+        if grv.get("price_scale_correction"):
+            raise HTTPException(409, f"GRV {grv.get('grv_number') or grv['id']} was already corrected")
+
+        current_total = D(grv_accepted_value(grv))
+        expected_total = D(request_item.expected_total).quantize(Decimal("0.01"))
+        if r2(current_total) != r2(expected_total):
+            raise HTTPException(
+                409,
+                f"GRV {grv.get('grv_number') or grv['id']} changed; refresh and review it again",
+            )
+
+        try:
+            corrected_items = [
+                {
+                    **line,
+                    "unit_cost": float(D(line.get("unit_cost")) / Decimal("1000")),
+                }
+                for line in grv.get("items", [])
+            ]
+            corrected = recalculate_grv_totals({
+                **grv,
+                "items": corrected_items,
+                "freight_cost": float(D(grv.get("freight_cost")) / Decimal("1000")),
+            })
+        except (InvalidOperation, OverflowError, TypeError, ValueError) as error:
+            raise HTTPException(
+                422,
+                f"Could not correct GRV {grv.get('grv_number') or grv['id']}: {error}",
+            ) from error
+
+        expected_corrected_total = (current_total / Decimal("1000")).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP,
+        )
+        if r2(corrected["total_including_vat"]) != float(expected_corrected_total):
+            raise HTTPException(
+                422,
+                f"GRV {grv.get('grv_number') or grv['id']} line values do not match its saved total; "
+                "no amounts were changed",
+            )
+        prepared.append((grv, corrected, current_total))
+
+    corrected_at = now_iso()
+    corrected_total = Decimal("0")
+    for grv, values, previous_total in prepared:
+        update_filter = {
+            "id": grv["id"],
+            "status": grv["status"],
+            "price_scale_correction": {"$exists": False},
+        }
+        if "updated_at" in grv:
+            update_filter["updated_at"] = grv["updated_at"]
+        if "total_including_vat" in grv:
+            update_filter["total_including_vat"] = grv["total_including_vat"]
+        else:
+            update_filter["total_including_vat"] = {"$exists": False}
+        values["updated_at"] = corrected_at
+        values["price_scale_correction"] = {
+            "factor": 1000,
+            "corrected_at": corrected_at,
+            "corrected_by": user.get("id", ""),
+            "previous_total_including_vat": r2(previous_total),
+        }
+        result = await db.grvs.update_one(update_filter, {"$set": values})
+        if not result.matched_count:
+            raise HTTPException(
+                409,
+                f"GRV {grv.get('grv_number') or grv['id']} changed during correction; "
+                "refresh and try again",
+            )
+        corrected_total += D(values["total_including_vat"])
+        await log_audit(
+            "grv", grv["id"], "prices_corrected_by_1000", user,
+            before={"total_including_vat": r2(previous_total)},
+            after={"total_including_vat": values["total_including_vat"]},
+            reason="Corrected GRV amounts entered 1000 times too high",
+        )
+
+    return {
+        "corrected_grvs": len(prepared),
+        "previous_total_including_vat": r2(sum(
+            (previous for _, _, previous in prepared), Decimal("0"),
+        )),
+        "total_including_vat": r2(corrected_total),
+        "inventory_changed": False,
+        "statuses_changed": False,
+    }
 
 
 async def _delete_grv_record(grv_id, user):

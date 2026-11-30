@@ -383,6 +383,139 @@ def test_only_company_owners_can_recalculate_grv_totals(monkeypatch):
     assert "total_including_vat" not in fake_db.grvs.documents[0]
 
 
+def test_owner_can_correct_selected_thousandfold_grv_prices_without_changing_stock_or_status(monkeypatch):
+    fake_db = FakeDatabase()
+    incorrect_totals = [88552000, 143458400, 88550000]
+    fake_db.grvs.documents = [
+        {
+            "id": f"grv-overpriced-{index}",
+            "grv_number": f"GRV-OVERPRICED-{index}",
+            "status": "completed",
+            "updated_at": "2026-11-01T10:00:00+00:00",
+            "items": [{
+                "accepted_quantity": 1000,
+                "container_count": 1000,
+                "unit_cost": amount / 1000,
+                "total_quantity": 1000,
+                "total_value": amount,
+            }],
+            "freight_cost": 0,
+            "vat_rate": 0,
+            "subtotal_accepted_value": amount,
+            "taxable_subtotal": amount,
+            "vat_amount": 0,
+            "total_including_vat": amount,
+        }
+        for index, amount in enumerate(incorrect_totals, start=1)
+    ]
+    _install_fake_grv_dependencies(monkeypatch, fake_db)
+    owner = {
+        "id": "owner-1",
+        "email": "owner@example.test",
+        "_active_company_id": "test-company",
+        "_active_role": "owner",
+    }
+    request = server.GRVPriceCorrectionIn(items=[
+        {"id": f"grv-overpriced-{index}", "expected_total": amount}
+        for index, amount in enumerate(incorrect_totals, start=1)
+    ])
+
+    result = asyncio.run(server.correct_grv_prices_by_1000(request, owner))
+
+    assert result == {
+        "corrected_grvs": 3,
+        "previous_total_including_vat": 320560400,
+        "total_including_vat": 320560.4,
+        "inventory_changed": False,
+        "statuses_changed": False,
+    }
+    for saved, previous_amount in zip(fake_db.grvs.documents, incorrect_totals):
+        assert saved["items"][0]["unit_cost"] == previous_amount / 1_000_000
+        assert saved["items"][0]["total_value"] == previous_amount / 1000
+        assert saved["subtotal_accepted_value"] == previous_amount / 1000
+        assert saved["total_including_vat"] == previous_amount / 1000
+        assert saved["price_scale_correction"]["factor"] == 1000
+        assert saved["status"] == "completed"
+    assert fake_db.stock_movements.documents == []
+
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(server.correct_grv_prices_by_1000(request, owner))
+    assert error.value.status_code == 409
+    assert fake_db.grvs.documents[0]["items"][0]["unit_cost"] == 88.552
+
+
+def test_grv_price_correction_rejects_stale_preview_without_writing(monkeypatch):
+    fake_db = FakeDatabase()
+    fake_db.grvs.documents = [{
+        "id": "grv-changed",
+        "grv_number": "GRV-CHANGED",
+        "status": "completed",
+        "items": [{
+            "accepted_quantity": 1000,
+            "unit_cost": 88552,
+            "total_value": 88552000,
+        }],
+        "freight_cost": 0,
+        "vat_rate": 0,
+        "total_including_vat": 88552000,
+    }]
+    _install_fake_grv_dependencies(monkeypatch, fake_db)
+    owner = {
+        "id": "owner-1",
+        "email": "owner@example.test",
+        "_active_company_id": "test-company",
+        "_active_role": "owner",
+    }
+    request = server.GRVPriceCorrectionIn(items=[
+        {"id": "grv-changed", "expected_total": 88553000},
+    ])
+
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(server.correct_grv_prices_by_1000(request, owner))
+
+    assert error.value.status_code == 409
+    assert fake_db.grvs.documents[0]["items"][0]["unit_cost"] == 88552
+    assert "price_scale_correction" not in fake_db.grvs.documents[0]
+
+
+def test_grv_price_correction_scales_freight_and_vat(monkeypatch):
+    fake_db = FakeDatabase()
+    fake_db.grvs.documents = [{
+        "id": "grv-with-freight",
+        "grv_number": "GRV-WITH-FREIGHT",
+        "status": "completed",
+        "items": [{
+            "accepted_quantity": 1000,
+            "container_count": 1000,
+            "unit_cost": 88551,
+            "total_quantity": 1000,
+            "total_value": 88551000,
+        }],
+        "freight_cost": 1000,
+        "vat_rate": 15,
+        "total_including_vat": 101834800,
+    }]
+    _install_fake_grv_dependencies(monkeypatch, fake_db)
+    owner = {
+        "id": "owner-1",
+        "email": "owner@example.test",
+        "_active_company_id": "test-company",
+        "_active_role": "owner",
+    }
+    request = server.GRVPriceCorrectionIn(items=[
+        {"id": "grv-with-freight", "expected_total": 101834800},
+    ])
+
+    asyncio.run(server.correct_grv_prices_by_1000(request, owner))
+
+    saved = fake_db.grvs.documents[0]
+    assert saved["freight_cost"] == 1
+    assert saved["subtotal_accepted_value"] == 88551
+    assert saved["taxable_subtotal"] == 88552
+    assert saved["vat_amount"] == 13282.8
+    assert saved["total_including_vat"] == 101834.8
+
+
 def test_partial_grvs_update_po_and_stock_once_without_creating_buyings(monkeypatch):
     fake_db = FakeDatabase()
     _install_fake_grv_dependencies(monkeypatch, fake_db)

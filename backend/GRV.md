@@ -16,6 +16,8 @@ Confirmed GRVs are immutable. Company administrators can reverse one with a requ
 
 The global owner or active company owner can use **Recalculate GRV totals** in the GRV register to repair older saved line values and persist each GRV's accepted subtotal, taxable subtotal, VAT, freight, and total including VAT. The operation validates all records before writing, applies only to the active company, and does not change GRV statuses, stock, purchase orders, or inventory movements.
 
+If confirmed GRV prices were entered 1,000 times too high, an owner can select the affected GRVs and use **Correct selected prices ÷1,000**. The confirmation lists each current and corrected total; the operation only accepts confirmed GRVs with totals of at least R1,000,000, checks that their source line values reconcile, and prevents correcting the same GRV twice. It scales line unit costs and freight, recalculates the saved totals, and records an audit marker. It does not modify stock, stock movements, purchase orders, or GRV statuses.
+
 PDF vouchers are generated in the browser. The current ERP has no document-upload storage, so GRVs retain delivery-note numbers and notes rather than uploaded attachments.
 
 ## Raw-material GRVs

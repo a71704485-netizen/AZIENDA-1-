@@ -48,3 +48,12 @@ test("SuperIQFoam replaces the two chemical menu links with the monthly sheet", 
   assert.ok(!manufacturingLinks.some((link) =>
     ["warehouse-chemical", "warehouse-chemical-inventory"].includes(link.section)));
 });
+
+test("Buyings is removed from navigation while purchasing essentials remain", () => {
+  const links = navigationLinksForCompany("superiqfoam");
+
+  assert.ok(!links.some((link) => link.path === "/buyings" || link.section === "buyings"));
+  assert.ok(links.some((link) => link.path === "/grv"));
+  assert.ok(links.some((link) => link.path === "/suppliers"));
+  assert.ok(links.some((link) => link.path === "/intercompany"));
+});
