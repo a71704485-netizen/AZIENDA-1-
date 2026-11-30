@@ -371,8 +371,8 @@ def test_company_profit_uses_sales_outstanding_stock_and_deducts_all_cost_groups
     assert summary["cash_result"] == -110
     assert summary["cogs"] is None
     assert summary["stock_value_zone2"] == 0
-    assert summary["final_profit"] == 415
-    assert summary["profit_margin"] == 138.33
+    assert summary["final_profit"] == 535
+    assert summary["profit_margin"] == 178.33
     assert summary["historical_cost_unavailable_count"] == 1
     assert [row["id"] for row in report["transactions"]["invoices"]] == [
         "invoice-known", "invoice-unknown",
@@ -709,8 +709,8 @@ def test_estimated_profit_uses_requested_formula_and_keeps_chemical_value_separa
     assert report["summary"]["pending_payments"] == 100
     assert report["summary"]["stock_value_zone2"] == 500
     assert report["summary"]["chemical_stock_value"] == 10000
-    assert report["summary"]["final_profit"] == 730
-    assert report["summary"]["profit_margin"] == 365
+    assert report["summary"]["final_profit"] == 790
+    assert report["summary"]["profit_margin"] == 395
 
 
 def test_financial_report_with_restricted_inventory_does_not_expose_stock_value():

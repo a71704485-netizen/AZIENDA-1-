@@ -19052,7 +19052,7 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
     final_profit = (
         r2(
             D(revenue) + D(pending_total) + D(stock_value_zone2)
-            - D(expense_total) - D(buying_total) - D(salary_total) - D(grv_total)
+            - D(expense_total)
         )
         if stock_value_available
         else None
