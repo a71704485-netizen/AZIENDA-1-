@@ -253,6 +253,15 @@ def test_grv_report_value_keeps_legacy_line_fallback_and_zero_vat():
     assert server.grv_accepted_value(grv) == 192
 
 
+def test_grv_report_uses_saved_total_including_vat_when_available():
+    assert server.grv_accepted_value({
+        "items": [{"accepted_quantity": 1, "unit_cost": 10, "total_value": 10}],
+        "freight_cost": 0,
+        "vat_rate": 0,
+        "total_including_vat": 71691,
+    }) == 71691
+
+
 def test_company_profit_uses_received_payments_and_deducts_all_expense_groups():
     report = report_data("expenses_only", salary_rows=[{
         "employee_id": "employee-1", "name": "Worker", "gross_salary": 20,

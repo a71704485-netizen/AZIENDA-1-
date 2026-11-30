@@ -259,6 +259,7 @@ def test_grv_preserves_container_price_basis_for_accepted_value(monkeypatch):
         purchase_order_id="po-1",
         received_date="2026-10-29",
         received_by="Receiver",
+        freight_cost=10500,
         items=[server.GRVLineIn(
             stock_id="stock-1",
             purchase_order_item_index=0,
@@ -273,6 +274,10 @@ def test_grv_preserves_container_price_basis_for_accepted_value(monkeypatch):
     async def scenario():
         created = await server.create_grv(body, user)
         line = created["items"][0]
+        assert created["freight_cost"] == 10500
+        assert created["subtotal_accepted_value"] == 2000
+        assert created["taxable_subtotal"] == 12500
+        assert created["total_including_vat"] == 12500
         assert line["container_count"] == 2
         assert line["container_capacity"] == 100
         assert line["price_basis"] == "per_unit"
@@ -280,6 +285,102 @@ def test_grv_preserves_container_price_basis_for_accepted_value(monkeypatch):
         assert line["total_value"] == 2000
 
     asyncio.run(scenario())
+
+
+def test_owner_can_recalculate_saved_grv_totals_without_touching_inventory_or_status(monkeypatch):
+    fake_db = FakeDatabase()
+    fake_db.grvs.documents = [{
+        "id": "grv-legacy",
+        "grv_number": "GRV-LEGACY",
+        "status": "completed",
+        "updated_at": "2026-11-01T10:00:00+00:00",
+        "items": [{
+            "accepted_quantity": 12,
+            "container_count": 12,
+            "size": "270",
+            "unit": "KG",
+            "unit_cost": 16,
+            "total_value": 192,
+        }],
+        "freight_cost": 10500,
+        "vat_rate": 15,
+    }]
+    _install_fake_grv_dependencies(monkeypatch, fake_db)
+    owner = {
+        "id": "owner-1",
+        "email": "owner@example.test",
+        "_active_company_id": "test-company",
+        "_active_role": "owner",
+    }
+
+    result = asyncio.run(server.recalculate_all_grv_totals(owner))
+
+    saved = fake_db.grvs.documents[0]
+    assert result == {
+        "recalculated_grvs": 1,
+        "total_including_vat": 71691,
+        "inventory_changed": False,
+        "statuses_changed": False,
+    }
+    assert saved["items"][0]["total_value"] == 51840
+    assert saved["subtotal_accepted_value"] == 51840
+    assert saved["taxable_subtotal"] == 62340
+    assert saved["vat_amount"] == 9351
+    assert saved["total_including_vat"] == 71691
+    assert saved["status"] == "completed"
+    assert saved["updated_at"] == "2026-11-01T10:00:00+00:00"
+    assert fake_db.stock_movements.documents == []
+
+
+def test_grv_totals_recalculation_validates_every_record_before_writing(monkeypatch):
+    fake_db = FakeDatabase()
+    fake_db.grvs.documents = [
+        {
+            "id": "grv-valid",
+            "status": "completed",
+            "items": [{"accepted_quantity": 1, "unit_cost": 10, "total_value": 10}],
+            "total_including_vat": 999,
+        },
+        {
+            "id": "grv-invalid",
+            "status": "completed",
+            "items": [{"accepted_quantity": 1, "unit_cost": "invalid", "total_value": 10}],
+        },
+    ]
+    _install_fake_grv_dependencies(monkeypatch, fake_db)
+    owner = {
+        "id": "owner-1",
+        "email": "owner@example.test",
+        "_active_company_id": "test-company",
+        "_active_role": "owner",
+    }
+
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(server.recalculate_all_grv_totals(owner))
+
+    assert error.value.status_code == 422
+    assert fake_db.grvs.documents[0]["total_including_vat"] == 999
+
+
+def test_only_company_owners_can_recalculate_grv_totals(monkeypatch):
+    fake_db = FakeDatabase()
+    fake_db.grvs.documents = [{
+        "id": "grv-legacy",
+        "status": "completed",
+        "items": [{"accepted_quantity": 1, "unit_cost": 10, "total_value": 10}],
+    }]
+    _install_fake_grv_dependencies(monkeypatch, fake_db)
+
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(server.recalculate_all_grv_totals({
+            "id": "admin-1",
+            "email": "admin@example.test",
+            "_active_company_id": "test-company",
+            "_active_role": "admin",
+        }))
+
+    assert error.value.status_code == 403
+    assert "total_including_vat" not in fake_db.grvs.documents[0]
 
 
 def test_partial_grvs_update_po_and_stock_once_without_creating_buyings(monkeypatch):

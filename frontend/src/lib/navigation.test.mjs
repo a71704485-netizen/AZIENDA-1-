@@ -33,6 +33,10 @@ test("SuperIQFoam replaces the two chemical menu links with the monthly sheet", 
   const superIqLinks = navigationLinksForCompany("superiqfoam");
   const superIqSections = superIqLinks.map((link) => link.section);
 
+  assert.equal(
+    superIqLinks.find((link) => link.section === "production")?.label,
+    "BLOCK CUTTING",
+  );
   assert.ok(superIqSections.includes("superiqfoam-monthly-sheet"));
   assert.ok(!superIqSections.includes("chemicals-quantity"));
   assert.ok(!superIqSections.includes("chemical-usage-log"));

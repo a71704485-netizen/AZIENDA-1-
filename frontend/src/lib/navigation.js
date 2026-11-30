@@ -33,7 +33,7 @@ export const NAV_GROUPS = [
     { to: "/company-inventory", label: "Company Inventory", icon: Boxes, section: "company-inventory" },
   ] },
   { id: "production", label: "PRODUCTION", collapsible: true, companyIds: ["superiqfoam"], items: [
-    { to: "/production", label: "Production", icon: Factory, section: "production" },
+    { to: "/production", label: "BLOCK CUTTING", icon: Factory, section: "production" },
     { to: "/production/monthly-sheet", label: "Production Management & Chemical Balance", icon: ClipboardList, section: "superiqfoam-monthly-sheet" },
   ] },
   { id: "warehouses", label: "WAREHOUSES", collapsible: true, companyId: "iqfoam-manufactoring", items: [

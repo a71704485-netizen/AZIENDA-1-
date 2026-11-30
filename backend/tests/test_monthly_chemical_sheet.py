@@ -37,11 +37,23 @@ def valid_monthly_sheet(**overrides):
 
 
 def test_monthly_chemical_sheet_accepts_calendar_week_rows():
-    sheet = server.MonthlyChemicalSheetIn(**valid_monthly_sheet())
+    payload = valid_monthly_sheet()
+    payload["arrivals"]["h2o"] = 25
+    payload["minimums"]["h2o"] = 5
+    payload["formula_rates"]["big_block"]["h2o"] = 1.5
+    payload["arrival_sources"] = [{
+        "grv_id": "grv-1",
+        "lines": [{"line_index": 0, "chemical_key": "h2o"}],
+    }]
+    sheet = server.MonthlyChemicalSheetIn(**payload)
 
     assert sheet.month == "2026-11"
     assert len(sheet.weeks) == 6
     assert set(sheet.formula_rates) == server.MONTHLY_SHEET_BLOCK_KEYS
+    assert sheet.arrivals.h2o == 25
+    assert sheet.minimums.h2o == 5
+    assert sheet.formula_rates["big_block"].h2o == 1.5
+    assert sheet.arrival_sources[0].lines[0].chemical_key == "h2o"
 
 
 @pytest.mark.parametrize("month", ["2026-00", "2026-13", "26-11"])

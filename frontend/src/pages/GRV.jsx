@@ -60,7 +60,12 @@ const lineValue = (line) => grvLineCalculations(line).subtotal;
 const lineDisplayValue = (line) => String(line.unit || "").trim().toUpperCase() === "KGR"
   ? lineValue(line)
   : (line.total_value ?? lineValue(line));
-const savedGrvTotals = (grv) => grvTotals(grv.items || [], grv.vat_rate || 0, grv.freight_cost || 0);
+const savedGrvTotals = (grv) => grvTotals(
+  grv.items || [],
+  grv.vat_rate || 0,
+  grv.freight_cost || 0,
+  grv,
+);
 const stockItemLabel = (item) => [item.size, item.product].filter(Boolean).join(" ");
 const intercompanyInvoiceItems = (invoice) => (invoice?.items || [])
   .filter((item) => (item.category || item.size || item.description)
@@ -264,6 +269,7 @@ export default function GRV() {
   const [scanReceivingMode, setScanReceivingMode] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [recalculatingTotals, setRecalculatingTotals] = useState(false);
   const [selectedGRVIds, setSelectedGRVIds] = useState([]);
   const [saving, setSaving] = useState(false);
   const [workingId, setWorkingId] = useState("");
@@ -582,6 +588,26 @@ export default function GRV() {
     }
   };
 
+  const recalculateAllGRVTotals = async () => {
+    if (recalculatingTotals) return;
+    if (!window.confirm(
+      "Recalculate totals for every GRV in the active company? This updates saved line values, freight, VAT, and totals only; it does not change stock, purchase orders, or GRV statuses.",
+    )) return;
+    setRecalculatingTotals(true);
+    try {
+      const result = await api.post("/grvs/recalculate-totals", {});
+      const count = Number(result.recalculated_grvs || 0);
+      toast.success(
+        `${count} GRV${count === 1 ? "" : "s"} recalculated. Stock and GRV statuses were not changed.`,
+      );
+      await refresh();
+    } catch (error) {
+      toast.error(`Could not recalculate GRV totals: ${apiError(error)}`);
+    } finally {
+      setRecalculatingTotals(false);
+    }
+  };
+
   const saveDraft = async (event) => {
     event.preventDefault();
     if (saving || !draft) return;
@@ -824,6 +850,17 @@ export default function GRV() {
             <p className="text-xs text-slate-500">Accepted GRV value including VAT in this view: {fmtMoney(totalValue)}</p>
           </div>
           <div className="flex items-center gap-3">
+            {canDeleteGRVs && <Btn
+              variant="outline"
+              onClick={recalculateAllGRVTotals}
+              disabled={recalculatingTotals || deleteBusy || records === null}
+              data-testid="grv-recalculate-totals"
+            >
+              {recalculatingTotals
+                ? <LoaderCircle size={15} className="animate-spin" />
+                : <RefreshCw size={15} />}
+              {recalculatingTotals ? "Recalculating..." : "Recalculate all GRV totals"}
+            </Btn>}
             {canDeleteGRVs && selectedGRVIds.length > 0 && <Btn
               variant="danger"
               onClick={deleteSelectedGRVs}

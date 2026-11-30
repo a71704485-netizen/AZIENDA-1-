@@ -14,6 +14,8 @@ GRVs do not create Buyings, expense records, supplier invoices, or payments. Con
 
 Confirmed GRVs are immutable. Company administrators can reverse one with a required reason; the reversal posts separate stock movements and reopens the related purchase-order quantities when stock is available. An interrupted reversal remains retryable and uses expiring stock locks so an abandoned lock does not permanently block later stock operations. Only the global owner and the owner of the active company can delete GRVs. They may select and delete one or multiple draft, pending-inspection, or cancelled (including reversed) GRVs; a confirmed GRV must be reversed before deletion. Admins and workers cannot delete GRVs. GRV records and the new indexes are scoped to the active company database/profile.
 
+The global owner or active company owner can use **Recalculate GRV totals** in the GRV register to repair older saved line values and persist each GRV's accepted subtotal, taxable subtotal, VAT, freight, and total including VAT. The operation validates all records before writing, applies only to the active company, and does not change GRV statuses, stock, purchase orders, or inventory movements.
+
 PDF vouchers are generated in the browser. The current ERP has no document-upload storage, so GRVs retain delivery-note numbers and notes rather than uploaded attachments.
 
 ## Raw-material GRVs

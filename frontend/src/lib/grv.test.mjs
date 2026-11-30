@@ -91,6 +91,31 @@ test("freight cost is included in the GRV taxable subtotal", () => {
   });
 });
 
+test("saved GRV breakdown and total including VAT are used when present", () => {
+  const line = {
+    accepted_quantity: 12,
+    container_count: 12,
+    container_capacity: 270,
+    price_basis: "per_unit",
+    unit: "KG",
+    unit_cost: 16,
+  };
+  assert.deepEqual(grvTotals([line], 15, 10500, {
+    subtotal_accepted_value: 51840,
+    taxable_subtotal: 62340,
+    vat_amount: 9351,
+    freight_cost: 10500,
+    total_including_vat: 71691,
+  }), {
+    subtotal: 51840,
+    taxableSubtotal: 62340,
+    vatAmount: 9351,
+    freightAmount: 10500,
+    total: 71691,
+  });
+  assert.equal(grvTotals([line], 0, 0, { total_including_vat: 71691 }).total, 71691);
+});
+
 test("GRV totals include freight cost separately", () => {
   assert.deepEqual(grvTotals([
     { accepted_quantity: 10, unit_cost: 10 },

@@ -8,6 +8,7 @@ import BarcodeScanner from "@/components/BarcodeScanner";
 import { useAuth } from "@/context/AuthContext";
 import { usesUnifiedPriceList } from "@/lib/company";
 import { assessBlockYield, expectedWhiteBlockYield } from "@/lib/blockYield.mjs";
+import { getBlockCuttingReportRows } from "@/lib/blockCuttingReport.mjs";
 
 const unitFactor = (unit = "") => {
   const normalized = unit.trim().toLowerCase();
@@ -30,6 +31,7 @@ export default function Production() {
   const [prices, setPrices] = useState([]);
   const [blockCuttings, setBlockCuttings] = useState([]);
   const [showArchivedCuttings, setShowArchivedCuttings] = useState(false);
+  const [blockCuttingReportDate, setBlockCuttingReportDate] = useState(today);
   const [cutOpen, setCutOpen] = useState(false);
   const [cutForm, setCutForm] = useState({
     block: "", size: "", date: today(), pieces_recovered: "", has_sheet: false,
@@ -360,40 +362,14 @@ export default function Production() {
   };
   const downloadBlockCuttingReport = async () => {
     if (downloadingBlockCuttingReport) return;
+    if (!blockCuttingReportDate) {
+      toast.error("Choose a report date");
+      return;
+    }
     setDownloadingBlockCuttingReport(true);
     try {
       const records = await api.get("/production/block-cutting");
-      const compareSize = (first, second) => {
-        const firstParts = String(first).match(/\d+(?:\.\d+)?/g)?.map(Number) || [];
-        const secondParts = String(second).match(/\d+(?:\.\d+)?/g)?.map(Number) || [];
-        for (let index = 0; index < Math.max(firstParts.length, secondParts.length); index += 1) {
-          const difference = (firstParts[index] ?? 0) - (secondParts[index] ?? 0);
-          if (difference) return difference;
-        }
-        return String(first).localeCompare(String(second));
-      };
-      const totals = new Map();
-      records.forEach((record) => {
-        if (record.archived) return;
-        const block = String(record.block || "Uncategorized").trim() || "Uncategorized";
-        const size = record.has_sheet
-          ? (record.sheet_mm ? `Sheet ${record.sheet_mm} mm` : "Sheet")
-          : String(record.size || "—").trim() || "—";
-        const quantity = record.has_sheet
-          ? Number(record.sheet_pieces_recovered || record.pieces_recovered || 0)
-          : Number(record.pieces_recovered || 0);
-        if (quantity <= 0) return;
-        const key = `${block.toLocaleLowerCase()}|${size.toLocaleLowerCase()}`;
-        totals.set(key, {
-          block,
-          size,
-          quantity: (totals.get(key)?.quantity || 0) + quantity,
-        });
-      });
-      const rows = [...totals.values()].sort((first, second) => {
-        const blockDifference = first.block.localeCompare(second.block);
-        return blockDifference || compareSize(first.size, second.size);
-      });
+      const rows = getBlockCuttingReportRows(records, blockCuttingReportDate);
       const grandTotal = rows.reduce((sum, row) => sum + row.quantity, 0);
 
       const { jsPDF } = await import("jspdf");
@@ -413,7 +389,7 @@ export default function Production() {
       pdf.setFontSize(14);
       pdf.text("BLOCK CUTTING REPORT", pageWidth - margin - 6, y + 10, { align: "right" });
       pdf.setFontSize(9);
-      pdf.text(`Date: ${today()}`, pageWidth - margin - 6, y + 18, { align: "right" });
+      pdf.text(`Date: ${blockCuttingReportDate}`, pageWidth - margin - 6, y + 18, { align: "right" });
 
       y += 31;
       const categoryWidth = 75;
@@ -450,6 +426,8 @@ export default function Production() {
             pdf.setFontSize(15);
             pdf.text("SUPER IQ-FOAM", margin + 6, y + 9);
             pdf.text("BLOCK CUTTING REPORT", pageWidth - margin - 6, y + 9, { align: "right" });
+            pdf.setFontSize(9);
+            pdf.text(`Date: ${blockCuttingReportDate}`, pageWidth - margin - 6, y + 16, { align: "right" });
             y += 24;
             pdf.setFillColor(226, 232, 240);
             pdf.setDrawColor(148, 163, 184);
@@ -489,8 +467,8 @@ export default function Production() {
       pdf.text("GRAND TOTAL", margin + 5, y + 9);
       pdf.text(String(grandTotal), pageWidth - margin - 5, y + 9, { align: "right" });
 
-      pdf.save(`block-cutting-report-${today()}.pdf`);
-      toast.success("Block Cutting Report PDF downloaded");
+      pdf.save(`block-cutting-report-${blockCuttingReportDate}.pdf`);
+      toast.success(`Block Cutting Report for ${blockCuttingReportDate} downloaded`);
     } catch (error) {
       toast.error(`Could not download block cutting report: ${apiError(error)}`);
     } finally {
@@ -647,12 +625,19 @@ export default function Production() {
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div><h2 className="font-semibold text-slate-800">Block Cutting</h2><p className="text-sm text-slate-500">Record output yield for Big Block White and review cutting losses.</p></div>
           <div className="flex flex-wrap items-center gap-3">
+            <Input
+              label="Report date"
+              type="date"
+              value={blockCuttingReportDate}
+              onChange={(event) => setBlockCuttingReportDate(event.target.value)}
+              data-testid="block-cutting-report-date"
+            />
             <label className="flex items-center gap-2 text-sm text-slate-600">
               <input type="checkbox" checked={showArchivedCuttings} onChange={(event) => setShowArchivedCuttings(event.target.checked)} data-testid="show-archived-block-cuttings" />
               Show archived
             </label>
-            <Btn variant="outline" onClick={downloadBlockCuttingReport} disabled={downloadingBlockCuttingReport} data-testid="download-block-cutting-report">
-              <Download size={16} /> {downloadingBlockCuttingReport ? "Preparing..." : "DOWLOAD BLOCK CUTTING REPORT"}
+            <Btn variant="outline" onClick={downloadBlockCuttingReport} disabled={downloadingBlockCuttingReport || !blockCuttingReportDate} data-testid="download-block-cutting-report">
+              <Download size={16} /> {downloadingBlockCuttingReport ? "Preparing..." : "Download selected date report"}
             </Btn>
             <Btn onClick={() => { setCutForm({ block: "", size: "", date: today(), pieces_recovered: "", has_sheet: false }); setCutScanProduct(null); setCutOpen(true); }} data-testid="add-block-cutting-btn"><Plus size={16} /> Add Block Cutted</Btn>
           </div>

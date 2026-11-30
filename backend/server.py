@@ -16,7 +16,7 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel as _PydanticBaseModel, ConfigDict, Field, field_validator, model_validator
 from typing import Dict, List, Optional, Any, Literal
 from datetime import datetime, timezone, date, timedelta
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
 import uuid, logging, jwt, bcrypt, math, asyncio
 import base64, hashlib, secrets
@@ -42,6 +42,7 @@ from grv_math import (
     aggregate_accepted_stock_lines,
     grv_confirmation_status,
     grv_line_total_value,
+    recalculate_grv_totals,
     validate_grv_line_quantities,
 )
 from smart_production_planner import build_smart_production_plan
@@ -15091,8 +15092,8 @@ class GRVLineIn(BaseModel):
     category: Optional[str] = ""
     unit: Optional[str] = ""
     container_type: Optional[str] = ""
-    container_count: Optional[float] = None
-    container_capacity: Optional[float] = None
+    container_count: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    container_capacity: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
     total_quantity: Optional[float] = None
     price_basis: Optional[Literal["per_unit", "per_container"]] = None
 
@@ -15109,7 +15110,7 @@ class GRVIn(BaseModel):
     source_intercompany_invoice_id: Optional[str] = ""
     source_intercompany_category: Optional[str] = ""
     vat_rate: float = Field(default=0, ge=0, le=100)
-    freight_cost: float = Field(default=0, ge=0)
+    freight_cost: float = Field(default=0, ge=0, allow_inf_nan=False)
     supplier_id: Optional[str] = ""
     supplier_name: Optional[str] = ""
     purchase_order_id: Optional[str] = ""
@@ -16019,6 +16020,7 @@ async def _grv_items_from_request(
             "container_count": data.get("container_count", data.get("accepted_quantity", 0)),
             "container_capacity": data.get("container_capacity") or 0,
             "price_basis": data.get("price_basis") or "per_container",
+            "unit": data.get("unit", ""),
         }
         try:
             calculated = validate_grv_line_quantities(
@@ -16266,6 +16268,10 @@ async def create_grv(body: GRVIn, user=Depends(get_current_user)):
         "edited_by": user["email"],
         "audit": [{"action": "created", "by": user["email"], "at": now_iso()}],
     }
+    try:
+        record.update(recalculate_grv_totals(record))
+    except (InvalidOperation, OverflowError, TypeError, ValueError) as error:
+        raise HTTPException(400, str(error)) from error
     created = await insert("grvs", record)
     await log_audit("grv", created["id"], "created", user, after=created)
     await emit_workflow_event("grv.created", {
@@ -16332,6 +16338,10 @@ async def edit_grv(grv_id: str, body: GRVIn, user=Depends(get_current_user)):
         "edited_by": user["email"],
         "audit": audit,
     }
+    try:
+        updates.update(recalculate_grv_totals({**before, **updates}))
+    except (InvalidOperation, OverflowError, TypeError, ValueError) as error:
+        raise HTTPException(400, str(error)) from error
     changed = await db.grvs.update_one(
         {"id": grv_id, "status": "draft"},
         {"$set": {**updates, "updated_at": now_iso()}},
@@ -16850,6 +16860,58 @@ async def rebuild_company_inventory_from_grvs(user=Depends(get_current_user)):
         raise HTTPException(404, "This action is available only for SUPERIQFOAM")
     require_grv_delete_owner(user)
     return await rebuild_superiqfoam_company_inventory(user)
+
+
+@api.post("/grvs/recalculate-totals")
+async def recalculate_all_grv_totals(user=Depends(get_current_user)):
+    require_grv_delete_owner(user)
+    prepared = []
+    async for grv in db.grvs.find({}, {"_id": 0}):
+        if not grv.get("id"):
+            raise HTTPException(422, "A GRV is missing its record ID; no totals were changed")
+        try:
+            totals = recalculate_grv_totals(grv)
+        except (InvalidOperation, OverflowError, TypeError, ValueError) as error:
+            reference = grv.get("grv_number") or grv["id"]
+            raise HTTPException(
+                422,
+                f"Could not recalculate GRV {reference}; no totals were changed: {error}",
+            ) from error
+        prepared.append((grv, totals))
+
+    recalculated_at = now_iso()
+    total_including_vat = Decimal("0")
+    for grv, totals in prepared:
+        update_filter = {"id": grv["id"]}
+        for field in ("status", "updated_at"):
+            if field in grv:
+                update_filter[field] = grv[field]
+        values = {
+            **totals,
+            "totals_recalculated_at": recalculated_at,
+            "totals_recalculated_by": user.get("id", ""),
+        }
+        result = await db.grvs.update_one(update_filter, {"$set": values})
+        if not result.matched_count:
+            raise HTTPException(
+                409,
+                f"GRV {grv.get('grv_number') or grv['id']} changed during recalculation; "
+                "refresh and run it again",
+            )
+        total_including_vat += Decimal(str(totals["total_including_vat"]))
+
+    summary = {
+        "recalculated_grvs": len(prepared),
+        "total_including_vat": r2(total_including_vat),
+        "inventory_changed": False,
+        "statuses_changed": False,
+    }
+    await log_audit(
+        "grv", "all", "totals_recalculated", user,
+        after=summary,
+        reason="Recalculated accepted subtotal, freight, VAT, and total including VAT",
+    )
+    return summary
 
 
 async def _delete_grv_record(grv_id, user):
@@ -17492,6 +17554,15 @@ GRV_CONFIRMED_STATUSES = ("completed", "partially_received", "discrepancy")
 
 
 def grv_accepted_value(grv):
+    saved_total = grv.get("total_including_vat")
+    if saved_total is not None:
+        try:
+            saved_total = Decimal(str(saved_total))
+        except (InvalidOperation, TypeError, ValueError):
+            saved_total = None
+        if saved_total is not None and saved_total.is_finite():
+            return r2(saved_total)
+
     accepted_subtotal = D(dsum(
         grv_line_total_value(line) for line in grv.get("items", [])
     ))

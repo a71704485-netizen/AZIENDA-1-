@@ -43,18 +43,36 @@ export function grvLineCalculations(line = {}) {
   };
 }
 
-export function grvTotals(items = [], vatRate = 0, freightCost = 0) {
-  const subtotal = items.reduce((sum, line) => sum + grvLineCalculations(line).subtotal, 0);
+export function grvTotals(items = [], vatRate = 0, freightCost = 0, savedTotals = {}) {
+  const calculatedSubtotal = items.reduce((sum, line) => sum + grvLineCalculations(line).subtotal, 0);
   const rate = parseGrvDecimal(vatRate);
   const freight = parseGrvDecimal(freightCost);
-  const freightAmount = Number.isFinite(freight) ? Math.max(0, freight) : 0;
-  const taxableSubtotal = subtotal + freightAmount;
-  const vatAmount = taxableSubtotal * (Number.isFinite(rate) ? rate : 0) / 100;
+  const savedOrCalculated = (value, calculated) => {
+    if (value == null || value === "") return calculated;
+    const parsed = parseGrvDecimal(value);
+    return Number.isFinite(parsed) ? parsed : calculated;
+  };
+  const subtotal = savedOrCalculated(
+    savedTotals.subtotal_accepted_value ?? savedTotals.accepted_subtotal,
+    calculatedSubtotal,
+  );
+  const freightAmount = Math.max(0, savedOrCalculated(
+    savedTotals.freight_cost,
+    Number.isFinite(freight) ? freight : 0,
+  ));
+  const taxableSubtotal = savedOrCalculated(
+    savedTotals.taxable_subtotal,
+    subtotal + freightAmount,
+  );
+  const vatAmount = savedOrCalculated(
+    savedTotals.vat_amount,
+    taxableSubtotal * (Number.isFinite(rate) ? rate : 0) / 100,
+  );
   return {
     subtotal,
     taxableSubtotal,
     vatAmount,
     freightAmount,
-    total: taxableSubtotal + vatAmount,
+    total: savedOrCalculated(savedTotals.total_including_vat, taxableSubtotal + vatAmount),
   };
 }

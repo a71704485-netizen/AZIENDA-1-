@@ -5,6 +5,7 @@ import pytest
 from grv_math import (
     aggregate_accepted_stock_lines,
     grv_confirmation_status,
+    recalculate_grv_totals,
     validate_grv_line_quantities,
 )
 
@@ -126,3 +127,41 @@ def test_kgr_always_uses_container_capacity_even_for_legacy_per_container_basis(
 
     assert result["total_quantity"] == 16800
     assert result["total_value"] == 624120
+
+
+def test_legacy_grv_recalculation_uses_container_size_freight_and_vat():
+    totals = recalculate_grv_totals({
+        "items": [{
+            "accepted_quantity": 12,
+            "container_count": 12,
+            "size": "270",
+            "unit": "KG",
+            "unit_cost": 16,
+            "total_value": 192,
+        }],
+        "freight_cost": 10500,
+        "vat_rate": 15,
+    })
+
+    assert totals["items"][0]["total_value"] == 51840
+    assert totals["subtotal_accepted_value"] == 51840
+    assert totals["taxable_subtotal"] == 62340
+    assert totals["vat_amount"] == 9351
+    assert totals["total_including_vat"] == 71691
+
+
+def test_legacy_grv_recalculation_keeps_per_container_basis_when_explicit():
+    totals = recalculate_grv_totals({
+        "items": [{
+            "accepted_quantity": 12,
+            "container_count": 12,
+            "container_capacity": 270,
+            "price_basis": "per_container",
+            "unit": "KG",
+            "unit_cost": 16,
+        }],
+        "vat_rate": 0,
+    })
+
+    assert totals["subtotal_accepted_value"] == 192
+    assert totals["total_including_vat"] == 192

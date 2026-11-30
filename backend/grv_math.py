@@ -1,5 +1,5 @@
 import math
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 
 def grv_line_total_quantity(line, accepted=None):
@@ -20,25 +20,89 @@ def grv_line_total_quantity(line, accepted=None):
 
 
 def grv_line_total_value(line):
-    container_count = Decimal(str(float(line.get("container_count") or line.get("accepted_quantity", 0))))
-    container_capacity = Decimal(str(float(line.get("container_capacity") or 0)))
-    unit_cost = Decimal(str(float(line.get("unit_cost", 0))))
+    return Decimal(str(recalculate_grv_line(line)["total_value"]))
+
+
+def _grv_decimal(value, name):
+    try:
+        result = Decimal(str(value or 0))
+    except (InvalidOperation, TypeError, ValueError) as error:
+        raise ValueError(f"GRV {name} must be a valid number") from error
+    if not result.is_finite() or result < 0:
+        raise ValueError(f"GRV {name} must be finite and non-negative")
+    return result
+
+
+def _grv_float(value, name):
+    try:
+        result = float(value)
+    except (OverflowError, TypeError, ValueError) as error:
+        raise ValueError(f"GRV {name} is outside the supported range") from error
+    if not math.isfinite(result):
+        raise ValueError(f"GRV {name} is outside the supported range")
+    return result
+
+
+def recalculate_grv_line(line):
+    accepted = _grv_decimal(line.get("accepted_quantity"), "accepted quantity")
+    count = _grv_decimal(line.get("container_count") or accepted, "container count")
     unit = str(line.get("unit") or "").strip().casefold()
     price_basis = line.get("price_basis")
-    if unit == "kgr" and container_capacity > 0:
-        quantity = container_count * container_capacity
-        return (quantity * unit_cost).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    if price_basis == "per_unit" and container_capacity > 0:
-        quantity = container_count * container_capacity
-        return (quantity * unit_cost).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    if price_basis == "per_container":
-        return (container_count * unit_cost).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    fallback = line.get("total_value")
-    if fallback is not None:
-        return Decimal(str(fallback)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    return (Decimal(str(float(line.get("accepted_quantity", 0)))) * unit_cost).quantize(
+    capacity = _grv_decimal(line.get("container_capacity"), "container capacity")
+    unit_capacity = unit in {
+        "kg", "kgs", "kgr", "kilogram", "kilograms",
+        "l", "liter", "liters", "litre", "litres",
+    }
+    if capacity == 0 and (price_basis == "per_unit" or unit_capacity):
+        size = line.get("size")
+        if size not in (None, ""):
+            capacity = _grv_decimal(size, "container capacity")
+
+    if unit == "kgr":
+        price_basis = "per_unit"
+    elif price_basis not in {"per_unit", "per_container"}:
+        price_basis = "per_unit" if unit_capacity and capacity > 0 else "per_container"
+
+    if price_basis == "per_unit":
+        stored_quantity = _grv_decimal(line.get("total_quantity"), "total quantity")
+        quantity = count * capacity if capacity > 0 else stored_quantity or accepted
+    else:
+        quantity = count
+    unit_cost = _grv_decimal(line.get("unit_cost"), "unit cost")
+    total_value = (quantity * unit_cost).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return {
+        **line,
+        "container_count": _grv_float(count, "container count"),
+        "container_capacity": _grv_float(capacity, "container capacity"),
+        "price_basis": price_basis,
+        "total_quantity": _grv_float(quantity, "total quantity"),
+        "total_value": _grv_float(total_value, "line total"),
+    }
+
+
+def recalculate_grv_totals(grv):
+    lines = [recalculate_grv_line(line) for line in grv.get("items", [])]
+    subtotal = sum(
+        (Decimal(str(line["total_value"])) for line in lines),
+        Decimal("0"),
+    ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    freight = _grv_decimal(grv.get("freight_cost"), "freight cost")
+    vat_rate = _grv_decimal(grv.get("vat_rate"), "VAT rate")
+    if vat_rate > 100:
+        raise ValueError("GRV VAT rate cannot exceed 100%")
+    taxable_subtotal = subtotal + freight
+    vat_amount = (taxable_subtotal * vat_rate / Decimal("100")).quantize(
         Decimal("0.01"), rounding=ROUND_HALF_UP,
     )
+    total = taxable_subtotal + vat_amount
+    return {
+        "items": lines,
+        "subtotal_accepted_value": _grv_float(subtotal, "accepted subtotal"),
+        "taxable_subtotal": _grv_float(taxable_subtotal, "taxable subtotal"),
+        "vat_amount": _grv_float(vat_amount, "VAT amount"),
+        "freight_cost": _grv_float(freight, "freight cost"),
+        "total_including_vat": _grv_float(total, "total including VAT"),
+    }
 
 
 def validate_grv_line_quantities(line, *, remaining=None):
