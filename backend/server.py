@@ -743,7 +743,7 @@ def enforce_worker_api_access(request, user):
             return
         if "client-payments" in allowed and re.fullmatch(r"invoices/[^/]+/payments", path) and method == "POST":
             return
-        if "client-payments" in allowed and re.fullmatch(r"payments/[^/]+/reverse", path) and method == "POST":
+        if "client-payments" in allowed and re.fullmatch(r"payments/[^/]+/(reverse|reinstate)", path) and method == "POST":
             return
         if path == "invoices" or path.startswith("invoices/"):
             raise HTTPException(403, "This worker account cannot perform this invoice action")
@@ -1347,7 +1347,7 @@ def worker_write_scope(path, method, user=None):
     }[normalized_method]
     if (
         re.fullmatch(r"invoices/[^/]+/(issue|void|daily-report)", normalized_path)
-        or re.fullmatch(r"payments/[^/]+/(reverse|daily-report)", normalized_path)
+        or re.fullmatch(r"payments/[^/]+/(reverse|reinstate|daily-report)", normalized_path)
         or normalized_path == "daily-report"
     ):
         operation = "update"
@@ -6222,12 +6222,13 @@ async def create_invoice_action_authorization(iid, action, password, user, targe
         raise HTTPException(404, "Invoice not found")
     if inv.get("archived") or inv.get("status") == "void":
         raise HTTPException(400, "This invoice cannot be changed")
-    if action in {"reverse_payment", "delete_payment"}:
+    if action in {"reverse_payment", "reinstate_payment", "delete_payment"}:
         if action == "delete_payment":
             raise HTTPException(409, "Payment history is permanent and cannot be deleted")
         payment = await db.payments.find_one({
             "id": target_id, "invoice_id": iid, "archived": {"$ne": True},
             **({"reversed": {"$ne": True}} if action == "reverse_payment" else {}),
+            **({"reversed": True} if action == "reinstate_payment" else {}),
         }, {"_id": 0, "id": 1})
         if not payment:
             raise HTTPException(404, "Payment not found or no longer available")
@@ -6287,9 +6288,11 @@ async def authorize_invoice_edit(iid: str, body: InvoiceEditAuthorizationIn, use
 
 @api.post("/invoices/{iid}/authorize-action")
 async def authorize_invoice_action(iid: str, body: InvoiceActionAuthorizationIn, user=Depends(get_current_user)):
-    if body.action not in {"void", "reverse_payment"}:
+    if body.action not in {"void", "reverse_payment", "reinstate_payment"}:
         raise HTTPException(400, "Unsupported supervisor action")
-    if body.action == "reverse_payment" and not body.target_id:
+    if body.action == "reinstate_payment" and user.get("_active_company_id") != DEFAULT_COMPANY_ID:
+        raise HTTPException(403, "Payment reinstatement is only available in the SuperIQFoam profile")
+    if body.action in {"reverse_payment", "reinstate_payment"} and not body.target_id:
         raise HTTPException(400, "A payment is required for this action")
     if body.action == "void" and body.target_id:
         raise HTTPException(400, "This action does not accept a target")
@@ -7297,9 +7300,15 @@ async def reverse_payment(pid: str, body: ReasonIn, user=Depends(get_current_use
         }, {"_id": 0})
         if not advance_source:
             raise HTTPException(409, "The source advance payment is no longer available")
+    reversed_at = now_iso()
     p = await db.payments.find_one_and_update(
         {"id": pid, "reversed": {"$ne": True}},
-        {"$set": {"reversed": True, "reversed_reason": body.reason, "reversed_at": now_iso(), "reversed_by": user["email"]}},
+        {
+            "$set": {"reversed": True, "reversed_reason": body.reason, "reversed_at": reversed_at, "reversed_by": user["email"]},
+            "$push": {"reversal_history": {
+                "reason": body.reason, "at": reversed_at, "by": user["email"],
+            }},
+        },
         projection={"_id": 0}, return_document=ReturnDocument.AFTER)
     if not p:
         raise HTTPException(400, "Payment not found or already reversed")
@@ -7323,6 +7332,81 @@ async def reverse_payment(pid: str, body: ReasonIn, user=Depends(get_current_use
     await log_audit("payment", pid, "reversed", user, before={"reversed": False}, after={"reversed": True}, reason=body.reason)
     await emit_workflow_event("payment.reversed", p)
     return p
+
+@api.post("/payments/{pid}/reinstate")
+async def reinstate_payment(pid: str, body: ReasonIn, user=Depends(get_current_user)):
+    if user.get("_active_company_id") != DEFAULT_COMPANY_ID:
+        raise HTTPException(403, "Payment reinstatement is only available in the SuperIQFoam profile")
+    if not body.reason.strip():
+        raise HTTPException(400, "A reason is required to reinstate a payment")
+    payment = await db.payments.find_one({"id": pid}, {"_id": 0})
+    if not payment:
+        raise HTTPException(404, "Payment not found")
+    # Reinstate the original invoice payment in place; other payment ledgers
+    # have separate balance/credit accounting and are intentionally excluded.
+    if payment.get("advance_payment") or payment.get("advance_allocation") or payment.get("other_balance_payment"):
+        raise HTTPException(400, "Only invoice payments can be reinstated")
+    if not payment.get("reversed"):
+        if payment.get("reinstatement_history"):
+            return payment  # Retry after a successful response is idempotent.
+        raise HTTPException(409, "Payment is not reversed")
+    if payment.get("archived") or not payment.get("invoice_id"):
+        raise HTTPException(409, "This invoice payment cannot be reinstated")
+    invoice_id = payment["invoice_id"]
+    invoice = await db.invoices.find_one({"id": invoice_id}, {"_id": 0})
+    if not invoice:
+        raise HTTPException(404, "Invoice not found")
+    if invoice.get("archived") or invoice.get("status") in ("draft", "void"):
+        raise HTTPException(409, "This invoice cannot accept a reinstated payment")
+
+    lock = await db.invoices.find_one_and_update(
+        {"id": invoice_id, "payment_lock": {"$ne": True}},
+        {"$set": {"payment_lock": True}},
+        projection={"_id": 0},
+    )
+    if not lock:
+        raise HTTPException(409, "Another payment for this invoice is being processed. Please retry")
+    try:
+        current = await recalc_invoice_payments(invoice_id)
+        amount = r2(payment.get("amount", 0))
+        outstanding = r2(current.get("outstanding", 0))
+        if amount <= 0 or amount > outstanding:
+            raise HTTPException(409, f"Reinstating this payment exceeds invoice outstanding balance of R {outstanding:.2f}")
+        await consume_invoice_action_authorization(
+            body.supervisor_authorization, invoice_id, "reinstate_payment", user, pid,
+        )
+        reinstated_at = now_iso()
+        updated = await db.payments.find_one_and_update(
+            {"id": pid, "invoice_id": invoice_id, "reversed": True, "archived": {"$ne": True}},
+            {
+                "$set": {
+                    "reversed": False,
+                    "reinstated_at": reinstated_at,
+                    "reinstated_by": user.get("email", ""),
+                    "reinstated_reason": body.reason.strip(),
+                },
+                "$push": {"reinstatement_history": {
+                    "reason": body.reason.strip(), "at": reinstated_at,
+                    "by": user.get("email", ""),
+                }},
+            },
+            projection={"_id": 0}, return_document=ReturnDocument.AFTER,
+        )
+        if not updated:
+            current_payment = await db.payments.find_one({"id": pid}, {"_id": 0})
+            if current_payment and current_payment.get("reinstatement_history") and not current_payment.get("reversed"):
+                return current_payment
+            raise HTTPException(409, "Payment is no longer available for reinstatement")
+        await recalc_invoice_payments(invoice_id)
+        await log_audit(
+            "payment", pid, "reinstated", user,
+            before={"reversed": True}, after={"reversed": False},
+            reason=body.reason.strip(),
+        )
+        await emit_workflow_event("payment.reinstated", updated)
+        return updated
+    finally:
+        await db.invoices.update_one({"id": invoice_id}, {"$unset": {"payment_lock": ""}})
 
 @api.delete("/payments/{pid}")
 async def delete_invoice_payment(pid: str, body: ReasonIn, user=Depends(get_current_user)):

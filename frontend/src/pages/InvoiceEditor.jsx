@@ -16,6 +16,7 @@ import {
 } from "@/lib/company";
 import { PAYMENT_METHODS } from "@/lib/paymentMethods";
 import { availableAdvancePayment } from "@/lib/advancePayments.mjs";
+import { canReinstateInvoicePayment, invoicePaymentActionPath } from "@/lib/paymentActions.mjs";
 import { useAuth } from "@/context/AuthContext";
 import { Card, Btn, Input, Select, Textarea, Badge, Modal } from "@/components/common";
 import { Copy, Download, Save, Send, CreditCard, Plus, Trash2, ArrowLeft, Ban, Printer, AlertTriangle, Pencil, X, History, Eye, EyeOff, Archive, Check, SlidersHorizontal } from "lucide-react";
@@ -376,12 +377,13 @@ export default function InvoiceEditor({ express = false }) {
         setInv({ ...inv, status: result.status, void_reason: action.reason });
         toast.success("Invoice voided");
       } else {
-        await api.post(`/payments/${action.paymentId}/reverse`, {
+        const isReinstate = action.action === "reinstate_payment";
+        await api.post(invoicePaymentActionPath(action.paymentId, action.action), {
           reason: action.reason,
           supervisor_authorization,
         });
         await reloadInv();
-        toast.success("Payment reversed");
+        toast.success(isReinstate ? "Payment reinstated" : "Payment reversed");
       }
       setPendingInvoiceAction(null);
       setEditAuthOpen(false);
@@ -1202,6 +1204,16 @@ export default function InvoiceEditor({ express = false }) {
     else setEditAuthOpen(true);
   };
 
+  const reinstatePayment = async (p) => {
+    const reason = window.prompt(`Reinstate payment of ${fmtMoney(p.amount)}? Enter a reason:`);
+    if (reason === null) return;
+    if (!reason.trim()) return toast.error("A reason is required");
+    const action = { action: "reinstate_payment", paymentId: p.id, reason: reason.trim() };
+    setPendingInvoiceAction(action);
+    if (user?.can_skip_supervisor_approval) await performInvoiceAction(action);
+    else setEditAuthOpen(true);
+  };
+
   const invoiceText = () => {
     const L = [];
     L.push(settings.company_name || "SUPER IQ-FOAM");
@@ -1614,6 +1626,7 @@ export default function InvoiceEditor({ express = false }) {
                     <span className="text-slate-500">{fmtDate(p.date)} · {p.method}{p.reversed && <span className="ml-1 text-red-600 font-semibold">Reversed</span>}</span>
                     <span className={`font-mono font-semibold ${p.reversed ? "line-through text-slate-400" : "text-emerald-600"}`}>{fmtMoney(p.amount)}</span>
                     {!p.reversed && <button onClick={() => reversePayment(p)} className="text-xs text-red-500 hover:underline" data-testid={`reverse-payment-${p.id}`}>Reverse</button>}
+                    {canReinstateInvoicePayment(p, user?.company_id) && <button onClick={() => reinstatePayment(p)} className="text-xs text-emerald-700 hover:underline" data-testid={`reinstate-payment-${p.id}`}>Reinstate</button>}
                   </div>))}</div>
               </Card>
             )}
@@ -1739,7 +1752,7 @@ export default function InvoiceEditor({ express = false }) {
       </Modal>
       <Modal open={editAuthOpen} onClose={() => { setEditAuthOpen(false); setSupervisorPassword(""); setPendingInvoiceAction(null); }} title="Supervisor approval required">
         <form onSubmit={authorizeEdit} className="space-y-4" data-testid="invoice-edit-authorization-form">
-          <p className="text-sm text-slate-600">Enter the supervisor password to {pendingInvoiceAction?.action === "void" ? "void this invoice" : pendingInvoiceAction?.action === "reverse_payment" ? "reverse this payment" : "edit this invoice"}.</p>
+          <p className="text-sm text-slate-600">Enter the supervisor password to {pendingInvoiceAction?.action === "void" ? "void this invoice" : pendingInvoiceAction?.action === "reverse_payment" ? "reverse this payment" : pendingInvoiceAction?.action === "reinstate_payment" ? "reinstate this payment" : "edit this invoice"}.</p>
           <Input label="Supervisor password" type="password" autoComplete="current-password" autoFocus required value={supervisorPassword} onChange={(event) => setSupervisorPassword(event.target.value)} data-testid="supervisor-password-input" />
           <div className="flex justify-end gap-2">
             <Btn type="button" variant="outline" onClick={() => { setEditAuthOpen(false); setSupervisorPassword(""); setPendingInvoiceAction(null); }}>Cancel</Btn>

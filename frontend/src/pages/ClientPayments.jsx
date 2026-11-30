@@ -7,6 +7,7 @@ import { Badge, Btn, Card, Empty, Input, Modal, PageHeader, Select, Textarea } f
 import { usesPriceZones } from "@/lib/company";
 import { downloadCustomerBalancePdf } from "@/lib/customerBalancePdf.mjs";
 import { PAYMENT_METHODS, RECEIVING_OPTIONS } from "@/lib/paymentMethods";
+import { canReinstateInvoicePayment, invoicePaymentActionPath } from "@/lib/paymentActions.mjs";
 import { useAuth } from "@/context/AuthContext";
 
 const newPayment = (invoice) => ({
@@ -184,26 +185,29 @@ export default function ClientPayments({ express = false }) {
     } catch (error) { toast.error(apiError(error)); }
   };
 
-  const performInvoicePaymentAction = async (record, reason, supervisorAuthorization) => {
+  const performInvoicePaymentAction = async (record, action, reason, supervisorAuthorization) => {
+    const isReinstate = action === "reinstate_payment";
     try {
-      await api.post(`/payments/${record.id}/reverse`, {
+      await api.post(invoicePaymentActionPath(record.id, action), {
         reason,
         supervisor_authorization: supervisorAuthorization,
       });
       setPendingPaymentReverse(null);
       setSupervisorPassword("");
-      toast.success("Payment reversed");
+      toast.success(isReinstate ? "Payment reinstated" : "Payment reversed");
       await Promise.all([refreshProfile(), loadCustomers()]);
     } catch (error) { toast.error(apiError(error)); }
   };
 
-  const requestInvoicePaymentAction = (record) => {
-    const reason = window.prompt(`Reverse payment of ${fmtMoney(record.amount)}? Enter a reason:`);
+  const requestInvoicePaymentAction = (record, action = "reverse_payment") => {
+    const isReinstate = action === "reinstate_payment";
+    const verb = isReinstate ? "Reinstate" : "Reverse";
+    const reason = window.prompt(`${verb} payment of ${fmtMoney(record.amount)}? Enter a reason:`);
     if (reason === null) return;
     if (!reason.trim()) return toast.error("A reason is required");
-    const pendingAction = { record, reason: reason.trim() };
-    if (record.advance_payment || user?.can_skip_supervisor_approval) {
-      performInvoicePaymentAction(record, pendingAction.reason);
+    const pendingAction = { record, action, reason: reason.trim() };
+    if ((!isReinstate && record.advance_payment) || user?.can_skip_supervisor_approval) {
+      performInvoicePaymentAction(record, action, pendingAction.reason);
     } else {
       setPendingPaymentReverse(pendingAction);
     }
@@ -214,14 +218,14 @@ export default function ClientPayments({ express = false }) {
     if (!pendingPaymentReverse || !supervisorPassword || authorizingReverse) return;
     setAuthorizingReverse(true);
     try {
-      const { record } = pendingPaymentReverse;
+      const { record, action } = pendingPaymentReverse;
       const approval = await api.post(`/invoices/${record.invoice_id}/authorize-action`, {
         password: supervisorPassword,
-        action: "reverse_payment",
+        action,
         target_id: record.id,
       });
       await performInvoicePaymentAction(
-        record, pendingPaymentReverse.reason, approval.authorization_id,
+        record, action, pendingPaymentReverse.reason, approval.authorization_id,
       );
     } catch (error) {
       toast.error(apiError(error));
@@ -524,6 +528,12 @@ export default function ClientPayments({ express = false }) {
                           className="text-xs text-red-500 hover:underline"
                           data-testid={`reverse-payment-${record.id}`}
                         >Reverse</button>}
+                        {canReinstateInvoicePayment(record, user?.company_id) && <button
+                          type="button"
+                          onClick={() => requestInvoicePaymentAction(record, "reinstate_payment")}
+                          className="text-xs text-emerald-700 hover:underline"
+                          data-testid={`reinstate-payment-${record.id}`}
+                        >Reinstate</button>}
                         <button
                           type="button"
                           onClick={() => setViewPayment(record)}
@@ -634,7 +644,7 @@ export default function ClientPayments({ express = false }) {
         title="Supervisor approval required"
       >
         <form onSubmit={authorizePaymentReverse} className="space-y-4" data-testid="payment-action-authorization-form">
-          <p className="text-sm text-slate-600">Enter the supervisor password to reverse this payment. This approval is required for every user role.</p>
+          <p className="text-sm text-slate-600">Enter the supervisor password to {pendingPaymentReverse?.action === "reinstate_payment" ? "reinstate" : "reverse"} this payment. This approval is required for every user role.</p>
           <Input
             label="Supervisor password"
             type="password"
