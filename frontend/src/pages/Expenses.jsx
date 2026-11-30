@@ -4,7 +4,8 @@ import { api, apiError } from "@/lib/api";
 import { fmtMoney, fmtDate, fmtDateTime, today } from "@/lib/format";
 import { useAuth } from "@/context/AuthContext";
 import { Card, Btn, Input, Select, Badge, Modal, PageHeader, Empty } from "@/components/common";
-import { Banknote, Eye, Plus, TrendingUp, TrendingDown, Wallet, Trash2, Pencil } from "lucide-react";
+import { Banknote, Download, Eye, Plus, TrendingUp, TrendingDown, Wallet, Trash2, Pencil } from "lucide-react";
+import { downloadMonthlyExpenseReportPdf } from "@/lib/monthlyExpenseReportPdf.mjs";
 
 const CATS = ["Factory Expenses", "General", "Materials", "Diesel", "Salaries", "Rent", "Vehicle", "Maintenance", "Other"];
 const SUPERIQFOAM_CATS = ["Bilal", "Yassine", "Bilal and Yassine", "Personal Car", "Home"];
@@ -55,9 +56,11 @@ export default function Expenses() {
   const [cat, setCat] = useState("");
   const [destinationCity, setDestinationCity] = useState("");
   const [month, setMonth] = useState("");
+  const [reportMonth, setReportMonth] = useState(() => today().slice(0, 7));
   const [dateFilter, setDateFilter] = useState("");
   const [q, setQ] = useState("");
   const [busy, setBusy] = useState(false);
+  const [downloadingReport, setDownloadingReport] = useState(false);
   const [pendingAction, setPendingAction] = useState(null);
   const [supervisorPassword, setSupervisorPassword] = useState("");
 
@@ -98,6 +101,19 @@ export default function Expenses() {
     return [...groups.values()].sort((a, b) => a.city.localeCompare(b.city));
   }, [list]);
   const filteredTotal = filtered.reduce((s, e) => s + (e.amount || 0), 0);
+
+  const downloadMonthlyReport = async () => {
+    if (!reportMonth || list === null || downloadingReport) return;
+    setDownloadingReport(true);
+    try {
+      await downloadMonthlyExpenseReportPdf(list, reportMonth);
+      toast.success("Monthly expenses PDF downloaded");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Could not download the monthly expenses PDF");
+    } finally {
+      setDownloadingReport(false);
+    }
+  };
 
   const save = async () => {
     if (!modal.description.trim()) return toast.error("Description required");
@@ -184,7 +200,25 @@ export default function Expenses() {
       </svg>
       <div className="relative z-10 space-y-6">
       <PageHeader title="Expenses" subtitle="Daily expenses and profit overview">
-        <Btn onClick={() => setModal(blank())} data-testid="add-expense-btn"><Plus size={16} /> Add Expense</Btn>
+        <div className="flex flex-wrap items-end gap-2">
+          <div className="w-40">
+            <Input
+              label="PDF month"
+              type="month"
+              value={reportMonth}
+              onChange={(event) => setReportMonth(event.target.value)}
+              data-testid="monthly-expenses-pdf-month"
+            />
+          </div>
+          <Btn
+            onClick={downloadMonthlyReport}
+            disabled={list === null || !reportMonth || downloadingReport}
+            data-testid="download-monthly-expenses-pdf"
+          >
+            <Download size={16} /> {downloadingReport ? "Preparing..." : "Monthly Expenses PDF"}
+          </Btn>
+          <Btn onClick={() => setModal(blank())} data-testid="add-expense-btn"><Plus size={16} /> Add Expense</Btn>
+        </div>
       </PageHeader>
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
