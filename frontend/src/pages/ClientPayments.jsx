@@ -46,7 +46,10 @@ export default function ClientPayments({ express = false }) {
   const [supervisorPassword, setSupervisorPassword] = useState("");
   const [authorizingReverse, setAuthorizingReverse] = useState(false);
   const [expressPaymentsSummaryOpen, setExpressPaymentsSummaryOpen] = useState(false);
+  const [paymentsSummaryMode, setPaymentsSummaryMode] = useState("day");
   const [expressPaymentsDate, setExpressPaymentsDate] = useState(today());
+  const [paymentsSummaryStartDate, setPaymentsSummaryStartDate] = useState(today());
+  const [paymentsSummaryEndDate, setPaymentsSummaryEndDate] = useState(today());
   const [expressPayments, setExpressPayments] = useState([]);
   const [expressPaymentsLoading, setExpressPaymentsLoading] = useState(false);
   const [expressPaymentsError, setExpressPaymentsError] = useState("");
@@ -81,12 +84,29 @@ export default function ClientPayments({ express = false }) {
 
   useEffect(() => {
     if (!expressPaymentsSummaryOpen) return undefined;
+    if (paymentsSummaryMode === "range" && (
+      !paymentsSummaryStartDate
+      || !paymentsSummaryEndDate
+      || paymentsSummaryStartDate > paymentsSummaryEndDate
+    )) {
+      setExpressPayments([]);
+      setExpressPaymentsError(
+        !paymentsSummaryStartDate || !paymentsSummaryEndDate
+          ? "Select both start and end dates."
+          : "Start date cannot be after end date.",
+      );
+      setExpressPaymentsLoading(false);
+      return undefined;
+    }
     let active = true;
     setExpressPaymentsLoading(true);
     setExpressPaymentsError("");
+    const params = paymentsSummaryMode === "range"
+      ? { start_date: paymentsSummaryStartDate, end_date: paymentsSummaryEndDate }
+      : { payment_date: expressPaymentsDate };
     api.getUncached(
       express ? "/express-payments" : "/payments/summary",
-      { payment_date: expressPaymentsDate },
+      params,
     )
       .then((records) => {
         if (active) setExpressPayments(records);
@@ -100,7 +120,14 @@ export default function ClientPayments({ express = false }) {
         if (active) setExpressPaymentsLoading(false);
       });
     return () => { active = false; };
-  }, [express, expressPaymentsSummaryOpen, expressPaymentsDate]);
+  }, [
+    express,
+    expressPaymentsSummaryOpen,
+    expressPaymentsDate,
+    paymentsSummaryMode,
+    paymentsSummaryStartDate,
+    paymentsSummaryEndDate,
+  ]);
 
   const filteredCustomers = useMemo(() => customers.filter((customer) =>
     `${customer.name} ${customer.phone || ""} ${customer.email || ""}`.toLowerCase().includes(query.trim().toLowerCase()),
@@ -303,7 +330,10 @@ export default function ClientPayments({ express = false }) {
         <Btn
           variant="outline"
           onClick={() => {
+            setPaymentsSummaryMode("day");
             setExpressPaymentsDate(today());
+            setPaymentsSummaryStartDate(today());
+            setPaymentsSummaryEndDate(today());
             setExpressPaymentsSummaryOpen(true);
           }}
           data-testid={express ? "express-payments-summary-open" : "payments-summary-open"}
@@ -576,16 +606,49 @@ export default function ClientPayments({ express = false }) {
       >
         <div className="space-y-4">
           <div className="flex flex-wrap items-end justify-between gap-3">
-            <Input
-              label="Payment date"
-              type="date"
-              value={expressPaymentsDate}
-              onChange={(event) => setExpressPaymentsDate(event.target.value || today())}
-              data-testid={express ? "express-payments-summary-date" : "payments-summary-date"}
-            />
+            <div className="flex flex-wrap items-end gap-3">
+              <Select
+                label="Show payments for"
+                value={paymentsSummaryMode}
+                onChange={(event) => setPaymentsSummaryMode(event.target.value)}
+                data-testid={express ? "express-payments-summary-mode" : "payments-summary-mode"}
+              >
+                <option value="day">One day</option>
+                <option value="range">Date range</option>
+              </Select>
+              {paymentsSummaryMode === "day" ? (
+                <Input
+                  label="Payment date"
+                  type="date"
+                  value={expressPaymentsDate}
+                  onChange={(event) => setExpressPaymentsDate(event.target.value || today())}
+                  data-testid={express ? "express-payments-summary-date" : "payments-summary-date"}
+                />
+              ) : (
+                <>
+                  <Input
+                    label="From"
+                    type="date"
+                    value={paymentsSummaryStartDate}
+                    onChange={(event) => setPaymentsSummaryStartDate(event.target.value)}
+                    data-testid={express ? "express-payments-summary-start-date" : "payments-summary-start-date"}
+                  />
+                  <Input
+                    label="To"
+                    type="date"
+                    min={paymentsSummaryStartDate || undefined}
+                    value={paymentsSummaryEndDate}
+                    onChange={(event) => setPaymentsSummaryEndDate(event.target.value)}
+                    data-testid={express ? "express-payments-summary-end-date" : "payments-summary-end-date"}
+                  />
+                </>
+              )}
+            </div>
             <div className="flex flex-wrap gap-3">
               <div className="rounded-lg bg-emerald-50 px-4 py-2">
-                <p className="text-xs text-slate-500">Payments on this date</p>
+                <p className="text-xs text-slate-500">
+                  Payments {paymentsSummaryMode === "day" ? "on this date" : "in this period"}
+                </p>
                 <p className="font-mono font-bold text-emerald-700" data-testid={express ? "express-payments-summary-total" : "payments-summary-total"}>{fmtMoney(expressPaymentsTotal)}</p>
               </div>
               {express && <div className="rounded-lg bg-blue-50 px-4 py-2">
@@ -599,7 +662,7 @@ export default function ClientPayments({ express = false }) {
           {expressPaymentsLoading ? (
             <p className="py-8 text-center text-sm text-slate-400" role="status">Loading payments...</p>
           ) : expressPayments.length === 0 ? (
-            <Empty title={`No ${express ? "Express Website " : ""}payments on this date`} />
+            <Empty title={`No ${express ? "Express Website " : ""}payments ${paymentsSummaryMode === "day" ? "on this date" : "in this period"}`} />
           ) : (
             <div className="overflow-x-auto rounded-lg border border-border">
               <table className="w-full text-sm">

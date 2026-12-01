@@ -7392,20 +7392,86 @@ async def get_payments(include_archived: bool = False, user=Depends(get_current_
     return await listall("payments", sort=("created_at", -1))
 
 
-@api.get("/payments/summary")
-async def get_payments_summary(payment_date: str, user=Depends(get_current_user)):
-    try:
-        selected_date = date.fromisoformat(payment_date).isoformat()
-    except (TypeError, ValueError):
-        raise HTTPException(422, "Payment date must be a valid YYYY-MM-DD date")
-    if selected_date != payment_date:
-        raise HTTPException(422, "Payment date must use YYYY-MM-DD format")
+async def payment_summary_records_for_period(start_date, end_date, conditions):
+    if start_date == end_date:
+        return await daily_report_records(
+            "payments", start_date.isoformat(), conditions, "created_at",
+        )
 
-    payments = await daily_report_records(
-        "payments",
-        selected_date,
+    lower_date = (start_date - timedelta(days=1)).isoformat()
+    upper_date = (end_date + timedelta(days=2)).isoformat()
+    lower_datetime = datetime.combine(
+        start_date - timedelta(days=1), datetime.min.time(), TZ,
+    ).astimezone(timezone.utc)
+    upper_datetime = datetime.combine(
+        end_date + timedelta(days=2), datetime.min.time(), TZ,
+    ).astimezone(timezone.utc)
+    query = {
+        "$and": [
+            {"$or": [
+                {"date": {"$gte": lower_date, "$lt": upper_date}},
+                {"date": {"$gte": lower_datetime, "$lt": upper_datetime}},
+            ]},
+            conditions,
+        ],
+    }
+    records = await db.payments.find(query, {"_id": 0}).sort("created_at", 1).to_list(None)
+    return [
+        record for record in records
+        if (record_date := record_local_date(record)) is not None
+        and start_date.isoformat() <= record_date <= end_date.isoformat()
+    ]
+
+
+def payment_summary_period(payment_date, start_date, end_date):
+    if payment_date:
+        if start_date or end_date:
+            raise HTTPException(422, "Choose either one payment date or a date range")
+        try:
+            selected = date.fromisoformat(payment_date)
+        except (TypeError, ValueError):
+            raise HTTPException(422, "Payment date must be a valid YYYY-MM-DD date")
+        if selected.isoformat() != payment_date:
+            raise HTTPException(422, "Payment date must use YYYY-MM-DD format")
+        return selected, selected
+
+    if not start_date or not end_date:
+        raise HTTPException(422, "Provide a payment date or both date-range boundaries")
+    try:
+        start = date.fromisoformat(start_date)
+        end = date.fromisoformat(end_date)
+    except (TypeError, ValueError):
+        raise HTTPException(422, "Date range must use valid YYYY-MM-DD dates")
+    if start.isoformat() != start_date or end.isoformat() != end_date:
+        raise HTTPException(422, "Date range must use YYYY-MM-DD format")
+    if start > end:
+        raise HTTPException(422, "Start date cannot be after end date")
+    return start, end
+
+
+async def payment_summary_records_for_request(
+    payment_date, start_date, end_date, conditions,
+):
+    period_start, period_end = payment_summary_period(
+        payment_date, start_date, end_date,
+    )
+    return await payment_summary_records_for_period(
+        period_start, period_end, conditions,
+    )
+
+
+@api.get("/payments/summary")
+async def get_payments_summary(
+    payment_date: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    user=Depends(get_current_user),
+):
+    payments = await payment_summary_records_for_request(
+        payment_date,
+        start_date,
+        end_date,
         {"archived": {"$ne": True}, "reversed": {"$ne": True}},
-        "created_at",
     )
     other_balance_rows = [
         {
@@ -7466,19 +7532,17 @@ async def get_payments_summary(payment_date: str, user=Depends(get_current_user)
 
 
 @api.get("/express-payments")
-async def get_express_payments(payment_date: str, user=Depends(get_current_user)):
-    try:
-        selected_date = date.fromisoformat(payment_date).isoformat()
-    except (TypeError, ValueError):
-        raise HTTPException(422, "Payment date must be a valid YYYY-MM-DD date")
-    if selected_date != payment_date:
-        raise HTTPException(422, "Payment date must use YYYY-MM-DD format")
-
-    payments = await daily_report_records(
-        "payments",
-        selected_date,
+async def get_express_payments(
+    payment_date: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    user=Depends(get_current_user),
+):
+    payments = await payment_summary_records_for_request(
+        payment_date,
+        start_date,
+        end_date,
         {"archived": {"$ne": True}, "reversed": {"$ne": True}},
-        "created_at",
     )
     other_balance_rows = [
         {

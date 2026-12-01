@@ -88,6 +88,83 @@ def test_payment_summary_rejects_invalid_date():
     assert error.value.status_code == 422
 
 
+def test_payment_summary_lists_all_payments_inclusive_of_selected_date_range(monkeypatch):
+    payments = [
+        {
+            "id": "range-start", "invoice_id": "standard-invoice",
+            "date": "2026-11-01", "amount": 10,
+        },
+        {
+            "id": "range-end", "invoice_id": "standard-invoice",
+            "date": "2026-12-01T10:00:00+02:00", "amount": 20,
+        },
+        {
+            "id": "outside-range", "invoice_id": "standard-invoice",
+            "date": "2026-12-02", "amount": 999,
+        },
+        {
+            "id": "advance-allocation", "invoice_id": "standard-invoice",
+            "date": "2026-11-15", "amount": 500, "advance_allocation": True,
+        },
+        {
+            "id": "reversed-payment", "invoice_id": "standard-invoice",
+            "date": "2026-11-15", "amount": 800, "reversed": True,
+        },
+    ]
+
+    class RangeCursor:
+        def __init__(self, records):
+            self.records = records
+
+        def sort(self, _field, _direction):
+            return self
+
+        async def to_list(self, _length):
+            return self.records
+
+    class RangePayments:
+        def find(self, query, _projection=None):
+            assert query["$and"][1] == {
+                "archived": {"$ne": True},
+                "reversed": {"$ne": True},
+            }
+            return RangeCursor([
+                payment for payment in payments
+                if not payment.get("reversed")
+            ])
+
+    class RangeDatabase(FakeDatabase):
+        payments = RangePayments()
+
+    monkeypatch.setattr(server, "db", RangeDatabase())
+    result = asyncio.run(server.get_payments_summary(
+        start_date="2026-11-01",
+        end_date="2026-12-01",
+        user={},
+    ))
+
+    assert [payment["id"] for payment in result] == ["range-start", "range-end"]
+    assert sum(payment["amount"] for payment in result) == 30
+
+
+@pytest.mark.parametrize(
+    ("payment_date", "start_date", "end_date"),
+    [
+        (None, "2026-11-02", None),
+        (None, "2026-12-01", "2026-11-01"),
+        ("2026-11-01", "2026-11-01", "2026-12-01"),
+        (None, "2026-02-30", "2026-03-01"),
+    ],
+)
+def test_payment_summary_rejects_invalid_or_ambiguous_periods(
+    payment_date, start_date, end_date,
+):
+    with pytest.raises(HTTPException) as error:
+        server.payment_summary_period(payment_date, start_date, end_date)
+
+    assert error.value.status_code == 422
+
+
 def test_daily_report_uses_payment_date_not_record_creation_date(monkeypatch):
     payments = [
         {
