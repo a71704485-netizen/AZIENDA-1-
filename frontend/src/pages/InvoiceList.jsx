@@ -58,6 +58,12 @@ export default function InvoiceList({ express = false }) {
   const [status, setStatus] = useState("all");
   const [zone, setZone] = useState("all");
   const [invoiceDate, setInvoiceDate] = useState("");
+  const [invoiceSummaryOpen, setInvoiceSummaryOpen] = useState(false);
+  const [invoiceSummaryStartDate, setInvoiceSummaryStartDate] = useState(today());
+  const [invoiceSummaryEndDate, setInvoiceSummaryEndDate] = useState(today());
+  const [invoiceSummary, setInvoiceSummary] = useState(null);
+  const [invoiceSummaryLoading, setInvoiceSummaryLoading] = useState(false);
+  const [invoiceSummaryError, setInvoiceSummaryError] = useState("");
   const [showArchived, setShowArchived] = useState(false);
   const [page, setPage] = useState(1);
   const [reload, setReload] = useState(0);
@@ -398,6 +404,52 @@ export default function InvoiceList({ express = false }) {
     });
     return () => { active = false; };
   }, [express, showArchived, canAccessInvoiceArchive, page, debouncedQ, status, zone, invoiceDate, user?.company_id, reload]);
+
+  useEffect(() => {
+    if (!invoiceSummaryOpen) return undefined;
+    if (
+      !invoiceSummaryStartDate
+      || !invoiceSummaryEndDate
+      || invoiceSummaryStartDate > invoiceSummaryEndDate
+    ) {
+      setInvoiceSummary(null);
+      setInvoiceSummaryError(
+        !invoiceSummaryStartDate || !invoiceSummaryEndDate
+          ? "Select both start and end dates."
+          : "Start date cannot be after end date.",
+      );
+      setInvoiceSummaryLoading(false);
+      return undefined;
+    }
+
+    let active = true;
+    setInvoiceSummary(null);
+    setInvoiceSummaryLoading(true);
+    setInvoiceSummaryError("");
+    api.getUncached("/invoices/summary", {
+      start_date: invoiceSummaryStartDate,
+      end_date: invoiceSummaryEndDate,
+      express,
+    })
+      .then((result) => {
+        if (active) setInvoiceSummary(result);
+      })
+      .catch((error) => {
+        if (!active) return;
+        setInvoiceSummary(null);
+        setInvoiceSummaryError(apiError(error));
+      })
+      .finally(() => {
+        if (active) setInvoiceSummaryLoading(false);
+      });
+    return () => { active = false; };
+  }, [
+    express,
+    invoiceSummaryOpen,
+    invoiceSummaryStartDate,
+    invoiceSummaryEndDate,
+    user?.company_id,
+  ]);
 
   useEffect(() => {
     setList([]);
@@ -771,6 +823,17 @@ export default function InvoiceList({ express = false }) {
   return (
     <div>
       <PageHeader title={express ? "Express Website Invoices" : "Invoices"} subtitle={loading ? "Loading invoices..." : `Showing ${rangeStart}–${rangeEnd} of ${total} invoices`}>
+        <Btn
+          variant="outline"
+          onClick={() => {
+            setInvoiceSummaryStartDate(today());
+            setInvoiceSummaryEndDate(today());
+            setInvoiceSummary(null);
+            setInvoiceSummaryError("");
+            setInvoiceSummaryOpen(true);
+          }}
+          data-testid={express ? "express-invoice-summary-open" : "invoice-summary-open"}
+        ><FileText size={16} /> Invoice Summary</Btn>
         <Btn onClick={() => nav(`${listPath}/new`)} data-testid="new-invoice-btn"><Plus size={16} /> Create Invoice</Btn>
       </PageHeader>
 
@@ -989,6 +1052,88 @@ export default function InvoiceList({ express = false }) {
         </div>
       </div>
       </>}
+
+      <Modal
+        open={invoiceSummaryOpen}
+        onClose={() => setInvoiceSummaryOpen(false)}
+        title={express ? "Express Invoice Summary" : "Invoice Summary"}
+        wide
+      >
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-end gap-3">
+            <Input
+              label="From"
+              type="date"
+              value={invoiceSummaryStartDate}
+              onChange={(event) => setInvoiceSummaryStartDate(event.target.value)}
+              data-testid={express ? "express-invoice-summary-start-date" : "invoice-summary-start-date"}
+            />
+            <Input
+              label="To"
+              type="date"
+              min={invoiceSummaryStartDate || undefined}
+              value={invoiceSummaryEndDate}
+              onChange={(event) => setInvoiceSummaryEndDate(event.target.value)}
+              data-testid={express ? "express-invoice-summary-end-date" : "invoice-summary-end-date"}
+            />
+          </div>
+
+          {invoiceSummaryError && <p className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">{invoiceSummaryError}</p>}
+          {invoiceSummaryLoading ? (
+            <p className="py-8 text-center text-sm text-slate-400" role="status">Loading invoice summary...</p>
+          ) : invoiceSummary && (
+            <>
+              {invoiceSummary.status === "incomplete" && (
+                <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800" role="status">
+                  The total is unavailable because {invoiceSummary.missing_total_count} invoice(s) do not have a valid recorded total.
+                </p>
+              )}
+              <div className="flex flex-wrap gap-3">
+                <div className="rounded-lg bg-slate-50 px-4 py-2">
+                  <p className="text-xs text-slate-500">Issued invoices in period</p>
+                  <p className="font-mono font-bold text-slate-800" data-testid={express ? "express-invoice-summary-count" : "invoice-summary-count"}>
+                    {invoiceSummary.invoice_count.toLocaleString()}
+                  </p>
+                </div>
+                <div className="rounded-lg bg-emerald-50 px-4 py-2">
+                  <p className="text-xs text-slate-500">Invoice value · ZAR</p>
+                  <p className="font-mono font-bold text-emerald-700" data-testid={express ? "express-invoice-summary-total" : "invoice-summary-total"}>
+                    {invoiceSummary.status === "incomplete" ? "Unavailable" : fmtMoney(invoiceSummary.total_value)}
+                  </p>
+                </div>
+              </div>
+              {invoiceSummary.invoices.length === 0 ? (
+                <Empty title="No issued invoices in this period" />
+              ) : (
+                <div className="overflow-x-auto rounded-lg border border-border">
+                  <table className="w-full text-sm">
+                    <thead className="bg-slate-50 text-left text-xs text-slate-500">
+                      <tr>
+                        <th className="px-3 py-2">Invoice</th>
+                        <th className="px-3 py-2">Customer</th>
+                        <th className="px-3 py-2">Date</th>
+                        <th className="px-3 py-2 text-right">Value · ZAR</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {invoiceSummary.invoices.map((invoice) => (
+                        <tr key={invoice.id} className="border-t border-border/60">
+                          <td className="px-3 py-2 font-mono">{invoice.number || "Invoice"}{invoice.opening_balance && <span className="ml-2 text-xs text-violet-700">Opening balance</span>}</td>
+                          <td className="px-3 py-2">{invoice.customer_name || "—"}</td>
+                          <td className="px-3 py-2">{fmtDate(invoice.date)}</td>
+                          <td className="px-3 py-2 text-right font-mono font-semibold">
+                            {invoice.total == null ? "Unavailable" : fmtMoney(invoice.total)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </Modal>
 
       <Modal open={viewOpen} onClose={() => setViewOpen(false)} title={`Invoice Details ${viewInvoice?.number || ""}`} wide>
         {viewLoading ? <p className="text-sm text-slate-500" role="status">Loading invoice details...</p> : viewInvoice && <div className="space-y-5 text-sm" data-testid={`invoice-details-${viewInvoice.id}`}>

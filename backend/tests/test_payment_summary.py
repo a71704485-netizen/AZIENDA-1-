@@ -27,8 +27,14 @@ class FakeInvoices:
         return FakeCursor([
             invoice for invoice in self.records
             if invoice["id"] in invoice_ids
-            and invoice.get("invoice_type") != "express"
-            and invoice.get("archived") is not True
+            and (
+                "invoice_type" not in query
+                or query["invoice_type"] == invoice.get("invoice_type")
+                or (
+                    query["invoice_type"] == {"$ne": "express"}
+                    and invoice.get("invoice_type") != "express"
+                )
+            )
         ])
 
 
@@ -56,6 +62,7 @@ def test_payment_summary_lists_standard_invoice_and_other_balance_payments(monke
         },
         {"id": "express-payment", "invoice_id": "express-invoice", "amount": 50},
         {"id": "archived-payment", "invoice_id": "archived-invoice", "amount": 10},
+        {"id": "orphan-payment", "invoice_id": "missing-invoice", "express": False, "amount": 12},
         {"id": "express-other-balance", "other_balance_payment": True, "express": True, "amount": 8},
     ]
 
@@ -73,12 +80,15 @@ def test_payment_summary_lists_standard_invoice_and_other_balance_payments(monke
 
     assert [payment["id"] for payment in result] == [
         "standard-other-balance", "advance-payment", "standard-payment",
+        "archived-payment", "orphan-payment",
     ]
     assert result[1]["customer_name"] == "Advance Client"
     assert result[1]["invoice_number"] == "Advance payment"
     assert result[2]["customer_name"] == "Standard Client"
     assert result[2]["invoice_number"] == "INV-1"
-    assert sum(payment["amount"] for payment in result) == 175
+    assert result[3]["archived_invoice"] is True
+    assert result[4]["invoice_missing"] is True
+    assert sum(payment["amount"] for payment in result) == 197
 
 
 def test_payment_summary_rejects_invalid_date():
@@ -205,3 +215,126 @@ def test_daily_report_uses_payment_date_not_record_creation_date(monkeypatch):
     ))
 
     assert [payment["id"] for payment in result] == ["backdated-payment"]
+
+
+def test_combined_payment_summary_counts_archived_and_orphan_payments_once(monkeypatch):
+    payments = [
+        {"id": "standard", "invoice_id": "standard-invoice", "express": False, "amount": 100},
+        {"id": "express", "invoice_id": "express-invoice", "express": True, "amount": 30},
+        {"id": "archived", "invoice_id": "archived-express-invoice", "amount": 15},
+        {"id": "orphan-standard", "invoice_id": "missing-standard", "express": False, "amount": 5},
+        {"id": "orphan-unclassified", "invoice_id": "missing-legacy", "amount": 7},
+        {"id": "advance", "advance_payment": True, "express": True, "amount": 10},
+        {"id": "allocation", "advance_allocation": True, "invoice_id": "standard-invoice", "express": False, "amount": 4},
+    ]
+
+    class Cursor:
+        async def to_list(self, _length):
+            return [
+                {"id": "standard-invoice", "invoice_type": "standard"},
+                {"id": "express-invoice", "invoice_type": "express"},
+                {"id": "archived-express-invoice", "invoice_type": "express", "archived": True},
+            ]
+
+    class Invoices:
+        def find(self, _query, _projection=None):
+            return Cursor()
+
+    class Database:
+        invoices = Invoices()
+
+    async def records_for_request(*_args):
+        return payments
+
+    monkeypatch.setattr(server, "payment_summary_records_for_request", records_for_request)
+    monkeypatch.setattr(server, "db", Database())
+
+    result = asyncio.run(server.get_combined_payment_summary(
+        payment_date="2026-11-06", user={},
+    ))
+
+    assert result["total_value"] == 167
+    assert result["status"] == "complete"
+    assert result["breakdown_status"] == "incomplete"
+    assert result["standard_total"] is None
+    assert result["express_total"] is None
+    assert result["unclassified_total"] == 7
+    assert result["unclassified_count"] == 1
+    assert result["archived_invoice_payment_count"] == 1
+    assert result["excluded_advance_allocation_count"] == 1
+    assert result["payment_count"] == 6
+
+
+def test_combined_payment_summary_respects_worker_payment_scope(monkeypatch):
+    payments = [
+        {"id": "standard", "invoice_id": "standard-invoice", "amount": 100},
+        {"id": "express", "invoice_id": "express-invoice", "amount": 30},
+        {"id": "unknown", "invoice_id": "deleted-invoice", "amount": 8},
+    ]
+
+    class Cursor:
+        async def to_list(self, _length):
+            return [
+                {"id": "standard-invoice", "invoice_type": "standard"},
+                {"id": "express-invoice", "invoice_type": "express"},
+            ]
+
+    class Invoices:
+        def find(self, _query, _projection=None):
+            return Cursor()
+
+    class Database:
+        invoices = Invoices()
+
+    async def records_for_request(*_args):
+        return payments
+
+    monkeypatch.setattr(server, "payment_summary_records_for_request", records_for_request)
+    monkeypatch.setattr(server, "db", Database())
+
+    result = asyncio.run(server.get_combined_payment_summary(
+        payment_date="2026-11-06",
+        user={
+            "is_worker": True,
+            "_active_role": "worker",
+            "worker_allowed_sections": ["client-payments"],
+        },
+    ))
+
+    assert result["status"] == "incomplete"
+    assert result["standard_total"] is None
+    assert result["express_total"] is None
+    assert result["total_value"] is None
+    assert result["can_view_standard"] is True
+    assert result["can_view_express"] is False
+    assert result["can_view_combined"] is False
+    assert result["payment_count"] == 1
+    assert result["unclassified_count"] == 1
+    assert result["unclassified_payments"] == []
+
+
+def test_combined_payment_summary_marks_missing_amount_incomplete(monkeypatch):
+    class Cursor:
+        async def to_list(self, _length):
+            return [{"id": "standard-invoice", "invoice_type": "standard"}]
+
+    class Invoices:
+        def find(self, _query, _projection=None):
+            return Cursor()
+
+    class Database:
+        invoices = Invoices()
+
+    async def records_for_request(*_args):
+        return [{"id": "missing-amount", "invoice_id": "standard-invoice"}]
+
+    monkeypatch.setattr(server, "payment_summary_records_for_request", records_for_request)
+    monkeypatch.setattr(server, "db", Database())
+
+    result = asyncio.run(server.get_combined_payment_summary(
+        payment_date="2026-11-06", user={},
+    ))
+
+    assert result["status"] == "incomplete"
+    assert result["total_value"] is None
+    assert result["invalid_amount_count"] == 1

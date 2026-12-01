@@ -6026,6 +6026,178 @@ async def get_invoices(
         return page_result
     return invs
 
+def invoice_summary_period(start_date, end_date):
+    try:
+        start = date.fromisoformat(start_date)
+        end = date.fromisoformat(end_date)
+    except (TypeError, ValueError):
+        raise HTTPException(422, "Date range must use valid YYYY-MM-DD dates")
+    if start.isoformat() != start_date or end.isoformat() != end_date:
+        raise HTTPException(422, "Date range must use YYYY-MM-DD format")
+    if start > end:
+        raise HTTPException(422, "Start date cannot be after end date")
+    return start.isoformat(), end.isoformat()
+
+
+@api.get("/invoices/summary")
+async def get_invoice_summary(
+    start_date: str,
+    end_date: str,
+    express: bool = False,
+    user=Depends(get_current_user),
+):
+    period_start, period_end = invoice_summary_period(start_date, end_date)
+    conditions = {
+        **invoice_list_query(express),
+        "status": {"$nin": ["draft", "void"]},
+    }
+    records = await financial_period_records(
+        "invoices",
+        date.fromisoformat(period_start),
+        date.fromisoformat(period_end),
+        conditions=conditions,
+    )
+    records.sort(key=lambda invoice: (
+        financial_record_date(invoice) or date.min,
+        str(invoice.get("number") or ""),
+    ))
+    invoices = []
+    total = Decimal("0")
+    missing_total_count = 0
+    for invoice in records:
+        amount = financial_amount_value(invoice.get("total"))
+        if amount is None:
+            missing_total_count += 1
+        else:
+            total += amount
+        invoices.append({
+            "id": invoice.get("id"),
+            "number": invoice.get("number"),
+            "customer_name": invoice.get("customer_name"),
+            "date": invoice.get("date"),
+            "total": r2(amount) if amount is not None else None,
+            "status": invoice.get("status") or "issued",
+            "opening_balance": bool(invoice.get("opening_balance")),
+        })
+    return {
+        "start_date": period_start,
+        "end_date": period_end,
+        "currency": "ZAR",
+        "invoice_count": len(invoices),
+        "total_value": r2(total) if missing_total_count == 0 else None,
+        "missing_total_count": missing_total_count,
+        "status": "incomplete" if missing_total_count else "complete",
+        "invoices": invoices,
+    }
+
+
+@api.get("/expenses/summary")
+async def get_expense_summary(
+    start_date: str,
+    end_date: str,
+    user=Depends(get_current_user),
+):
+    period_start, period_end = invoice_summary_period(start_date, end_date)
+    records = await financial_period_records(
+        "expenses",
+        date.fromisoformat(period_start),
+        date.fromisoformat(period_end),
+        conditions={"voided": {"$ne": True}, "archived": {"$ne": True}},
+    )
+    records.sort(key=lambda expense: (
+        financial_record_date(expense) or date.min,
+        str(expense.get("description") or ""),
+        str(expense.get("id") or ""),
+    ))
+
+    expenses = []
+    total = Decimal("0")
+    missing_amount_count = 0
+    for expense in records:
+        amount = financial_amount_value(expense.get("amount"))
+        if amount is None:
+            missing_amount_count += 1
+        else:
+            total += amount
+        expenses.append({
+            "id": expense.get("id"),
+            "date": expense.get("date"),
+            "description": expense.get("description"),
+            "category": expense.get("category") or "General",
+            "reference": expense.get("reference"),
+            "amount": r2(amount) if amount is not None else None,
+            "source_key": expense.get("source_key"),
+        })
+
+    return {
+        "start_date": period_start,
+        "end_date": period_end,
+        "currency": "ZAR",
+        "expense_count": len(expenses),
+        "total_value": r2(total) if missing_amount_count == 0 else None,
+        "missing_amount_count": missing_amount_count,
+        "status": "incomplete" if missing_amount_count else "complete",
+        "expenses": expenses,
+    }
+
+
+@api.get("/grvs/summary")
+async def get_grv_summary(
+    start_date: str,
+    end_date: str,
+    user=Depends(get_current_user),
+):
+    period_start, period_end = invoice_summary_period(start_date, end_date)
+    records = await financial_period_records(
+        "grvs",
+        date.fromisoformat(period_start),
+        date.fromisoformat(period_end),
+        date_field="received_date",
+    )
+    records.sort(key=lambda grv: (
+        financial_record_date(grv, "received_date") or date.min,
+        str(grv.get("grv_number") or ""),
+        str(grv.get("id") or ""),
+    ))
+    confirmed = [
+        grv for grv in records
+        if grv.get("status") in GRV_CONFIRMED_STATUSES
+    ]
+
+    grvs = []
+    total = Decimal("0")
+    manual_review_count = 0
+    for grv in confirmed:
+        amount = _grv_official_total(grv)
+        if amount is None:
+            manual_review_count += 1
+        else:
+            total += amount
+        grvs.append({
+            "id": grv.get("id"),
+            "grv_number": grv.get("grv_number"),
+            "received_date": grv.get("received_date"),
+            "supplier_name": grv.get("supplier_name"),
+            "purpose": grv.get("purpose"),
+            "status": grv.get("status"),
+            "total_including_vat": r2(amount) if amount is not None else None,
+            "manual_review_required": amount is None,
+        })
+
+    return {
+        "start_date": period_start,
+        "end_date": period_end,
+        "currency": "ZAR",
+        "grv_count": len(grvs),
+        "period_record_count": len(records),
+        "excluded_status_count": len(records) - len(confirmed),
+        "total_value": r2(total) if manual_review_count == 0 else None,
+        "manual_review_count": manual_review_count,
+        "status": "incomplete" if manual_review_count else "complete",
+        "grvs": grvs,
+    }
+
+
 @api.get("/invoices/{iid}")
 async def get_invoice(iid: str, user=Depends(get_current_user)):
     inv = await db.invoices.find_one({"id": iid}, {"_id": 0})
@@ -7224,6 +7396,7 @@ async def record_payment(iid: str, body: PaymentIn, user=Depends(get_current_use
             pay.pop("idempotency_key")
         pay.update({"amount": amt, "invoice_id": iid, "invoice_number": inv.get("number"),
                     "customer_id": inv.get("customer_id"), "customer_name": inv.get("customer_name"),
+                    "express": inv.get("invoice_type") == "express",
                     "reversed": False, "user": user["email"]})
         try:
             pay_rec = await insert("payments", pay)
@@ -7460,6 +7633,147 @@ async def payment_summary_records_for_request(
     )
 
 
+def payment_summary_bucket(payment, invoice_by_id):
+    if payment.get("advance_allocation"):
+        return None, False
+    if payment.get("other_balance_payment") or payment.get("advance_payment"):
+        return ("express" if payment.get("express") is True else "standard"), False
+
+    invoice = invoice_by_id.get(payment.get("invoice_id"))
+    if invoice:
+        invoice_is_express = invoice.get("invoice_type") == "express"
+        mismatch = (
+            isinstance(payment.get("express"), bool)
+            and payment["express"] != invoice_is_express
+        )
+        return ("express" if invoice_is_express else "standard"), mismatch
+
+    if isinstance(payment.get("express"), bool):
+        return ("express" if payment["express"] else "standard"), False
+    return "unclassified", False
+
+
+def payment_summary_amount(payment):
+    amount = financial_amount_value(payment.get("amount"))
+    return r2(amount) if amount is not None else None
+
+
+@api.get("/payments/summary/combined")
+async def get_combined_payment_summary(
+    payment_date: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    user=Depends(get_current_user),
+):
+    payments = await payment_summary_records_for_request(
+        payment_date,
+        start_date,
+        end_date,
+        {"archived": {"$ne": True}, "reversed": {"$ne": True}},
+    )
+    restricted_worker = worker_restrictions_apply(user)
+    can_view_standard = (
+        not restricted_worker
+        or "client-payments" in set(user.get("worker_allowed_sections") or [])
+    )
+    can_view_express = (
+        not restricted_worker
+        or "express-client-payments" in set(user.get("worker_allowed_sections") or [])
+    )
+    can_view_combined = can_view_standard and can_view_express
+    invoice_ids = list({
+        payment.get("invoice_id")
+        for payment in payments
+        if payment.get("invoice_id") and not payment.get("advance_allocation")
+    })
+    invoices = await db.invoices.find(
+        {"id": {"$in": invoice_ids}},
+        {"_id": 0, "id": 1, "invoice_type": 1, "archived": 1},
+    ).to_list(None) if invoice_ids else []
+    invoice_by_id = {invoice["id"]: invoice for invoice in invoices}
+
+    totals = {"standard": Decimal("0"), "express": Decimal("0"), "unclassified": Decimal("0")}
+    counts = {"standard": 0, "express": 0, "unclassified": 0}
+    amount_errors = 0
+    mismatch_count = 0
+    allocation_count = 0
+    archived_invoice_payment_count = 0
+    total = Decimal("0")
+    included_count = 0
+    unclassified_out_of_scope_count = 0
+    unclassified_payments = []
+    for payment in payments:
+        bucket, mismatch = payment_summary_bucket(payment, invoice_by_id)
+        if bucket is None:
+            if (
+                payment.get("express") is True and can_view_express
+                or payment.get("express") is False and can_view_standard
+            ):
+                allocation_count += 1
+            continue
+        if bucket == "unclassified" and not can_view_combined:
+            unclassified_out_of_scope_count += 1
+            continue
+        if bucket == "standard" and not can_view_standard:
+            continue
+        if bucket == "express" and not can_view_express:
+            continue
+
+        included_count += 1
+        counts[bucket] += 1
+        mismatch_count += int(mismatch)
+        if bucket == "unclassified":
+            unclassified_payments.append({
+                "id": payment.get("id"),
+                "date": payment.get("date"),
+                "amount": payment_summary_amount(payment),
+                "customer_name": payment.get("customer_name") or "",
+                "reference": payment.get("reference") or "",
+                "method": payment.get("method") or "",
+                "invoice_number": payment.get("invoice_number") or "Invoice unavailable",
+            })
+        invoice = invoice_by_id.get(payment.get("invoice_id"))
+        if invoice and invoice.get("archived") is True:
+            archived_invoice_payment_count += 1
+
+        amount = financial_amount_value(payment.get("amount"))
+        if amount is None:
+            amount_errors += 1
+            continue
+        total += amount
+        totals[bucket] += amount
+
+    amounts_complete = amount_errors == 0 and unclassified_out_of_scope_count == 0
+    unclassified_count = counts["unclassified"] + unclassified_out_of_scope_count
+    breakdown_complete = unclassified_count == 0 and mismatch_count == 0
+    return {
+        "status": "complete" if amounts_complete else "incomplete",
+        "breakdown_status": "complete" if breakdown_complete else "incomplete",
+        "total_value": r2(total) if amounts_complete and can_view_combined else None,
+        "standard_total": r2(totals["standard"]) if can_view_standard and amounts_complete and breakdown_complete else None,
+        "express_total": r2(totals["express"]) if can_view_express and amounts_complete and breakdown_complete else None,
+        "unclassified_total": r2(totals["unclassified"]) if amounts_complete and can_view_combined else None,
+        "unclassified_included": can_view_combined,
+        "payment_count": included_count,
+        "standard_count": counts["standard"],
+        "express_count": counts["express"],
+        "unclassified_count": unclassified_count,
+        "invalid_amount_count": amount_errors,
+        "type_mismatch_count": mismatch_count,
+        "excluded_advance_allocation_count": allocation_count,
+        "archived_invoice_payment_count": archived_invoice_payment_count,
+        "can_view_standard": can_view_standard,
+        "can_view_express": can_view_express,
+        "can_view_combined": can_view_combined,
+        "incomplete_reason": (
+            "Unclassified payment records cannot be assigned within this account's permitted payment sections"
+            if unclassified_out_of_scope_count
+            else None
+        ),
+        "unclassified_payments": unclassified_payments if can_view_combined else [],
+    }
+
+
 @api.get("/payments/summary")
 async def get_payments_summary(
     payment_date: Optional[str] = None,
@@ -7476,7 +7790,7 @@ async def get_payments_summary(
     other_balance_rows = [
         {
             "id": payment.get("id"), "invoice_id": None, "date": payment.get("date"),
-            "amount": r2(payment.get("amount", 0)), "method": payment.get("method") or "",
+            "amount": payment_summary_amount(payment), "method": payment.get("method") or "",
             "receiving_on": payment.get("receiving_on") or "", "reference": payment.get("reference") or "",
             "notes": payment.get("notes") or "", "invoice_number": "Other balance",
             "customer_name": payment.get("customer_name") or "",
@@ -7487,7 +7801,7 @@ async def get_payments_summary(
     advance_rows = [
         {
             "id": payment.get("id"), "invoice_id": None, "date": payment.get("date"),
-            "amount": r2(payment.get("amount", 0)), "method": payment.get("method") or "",
+            "amount": payment_summary_amount(payment), "method": payment.get("method") or "",
             "receiving_on": payment.get("receiving_on") or "", "reference": payment.get("reference") or "",
             "notes": payment.get("notes") or "", "invoice_number": "Advance payment",
             "customer_name": payment.get("customer_name") or "",
@@ -7500,35 +7814,60 @@ async def get_payments_summary(
         for payment in payments
         if payment.get("invoice_id")
         and not payment.get("other_balance_payment")
+        and not payment.get("advance_payment")
         and not payment.get("advance_allocation")
     })
-    if not invoice_ids:
-        return other_balance_rows + advance_rows
     invoices = await db.invoices.find(
         {
             "id": {"$in": invoice_ids},
             "invoice_type": {"$ne": "express"},
-            "archived": {"$ne": True},
         },
-        {"_id": 0, "id": 1, "number": 1, "customer_name": 1},
-    ).to_list(None)
+        {"_id": 0, "id": 1, "number": 1, "customer_name": 1, "archived": 1},
+    ).to_list(None) if invoice_ids else []
     invoice_by_id = {invoice["id"]: invoice for invoice in invoices}
-    return other_balance_rows + advance_rows + [
+    invoice_payment_rows = [
         {
             "id": payment.get("id"),
             "invoice_id": payment.get("invoice_id"),
             "date": payment.get("date"),
-            "amount": r2(payment.get("amount", 0)),
+            "amount": payment_summary_amount(payment),
             "method": payment.get("method") or "",
             "receiving_on": payment.get("receiving_on") or "",
             "reference": payment.get("reference") or "",
             "notes": payment.get("notes") or "",
             "invoice_number": payment.get("invoice_number") or invoice_by_id[payment["invoice_id"]].get("number") or "",
             "customer_name": payment.get("customer_name") or invoice_by_id[payment["invoice_id"]].get("customer_name") or "",
+            "archived_invoice": invoice_by_id[payment["invoice_id"]].get("archived") is True,
         }
         for payment in payments
-        if payment.get("invoice_id") in invoice_by_id and not payment.get("advance_allocation")
+        if payment.get("invoice_id") in invoice_by_id
+        and not payment.get("advance_allocation")
+        and not payment.get("advance_payment")
+        and not payment.get("other_balance_payment")
     ]
+    unlinked_payment_rows = [
+        {
+            "id": payment.get("id"),
+            "invoice_id": payment.get("invoice_id"),
+            "date": payment.get("date"),
+            "amount": payment_summary_amount(payment),
+            "method": payment.get("method") or "",
+            "receiving_on": payment.get("receiving_on") or "",
+            "reference": payment.get("reference") or "",
+            "notes": payment.get("notes") or "",
+            "invoice_number": payment.get("invoice_number") or "Invoice unavailable",
+            "customer_name": payment.get("customer_name") or "",
+            "invoice_missing": True,
+        }
+        for payment in payments
+        if payment.get("invoice_id")
+        and payment.get("invoice_id") not in invoice_by_id
+        and payment.get("express") is False
+        and not payment.get("advance_allocation")
+        and not payment.get("advance_payment")
+        and not payment.get("other_balance_payment")
+    ]
+    return other_balance_rows + advance_rows + invoice_payment_rows + unlinked_payment_rows
 
 
 @api.get("/express-payments")
@@ -7547,7 +7886,7 @@ async def get_express_payments(
     other_balance_rows = [
         {
             "id": payment.get("id"), "invoice_id": None, "date": payment.get("date"),
-            "amount": r2(payment.get("amount", 0)), "method": payment.get("method") or "",
+            "amount": payment_summary_amount(payment), "method": payment.get("method") or "",
             "receiving_on": payment.get("receiving_on") or "", "reference": payment.get("reference") or "",
             "notes": payment.get("notes") or "", "invoice_number": "Other balance",
             "customer_name": payment.get("customer_name") or "",
@@ -7559,7 +7898,7 @@ async def get_express_payments(
     advance_rows = [
         {
             "id": payment.get("id"), "invoice_id": None, "date": payment.get("date"),
-            "amount": r2(payment.get("amount", 0)), "method": payment.get("method") or "",
+            "amount": payment_summary_amount(payment), "method": payment.get("method") or "",
             "receiving_on": payment.get("receiving_on") or "", "reference": payment.get("reference") or "",
             "notes": payment.get("notes") or "", "invoice_number": "Advance payment",
             "customer_name": payment.get("customer_name") or "",
@@ -7570,28 +7909,26 @@ async def get_express_payments(
     ]
     payment_invoice_ids = list({
         payment.get("invoice_id") for payment in payments
-        if payment.get("invoice_id") and not payment.get("advance_allocation")
+        if payment.get("invoice_id")
+        and not payment.get("advance_allocation")
+        and not payment.get("advance_payment")
+        and not payment.get("other_balance_payment")
     })
-    if not payment_invoice_ids:
-        return other_balance_rows + advance_rows
     invoices = await db.invoices.find(
         {
             "id": {"$in": payment_invoice_ids},
             "invoice_type": "express",
-            "archived": {"$ne": True},
         },
-        {"_id": 0, "id": 1, "number": 1, "customer_name": 1, "include_on_daily_report": 1},
-    ).to_list(None)
+        {"_id": 0, "id": 1, "number": 1, "customer_name": 1, "include_on_daily_report": 1, "archived": 1},
+    ).to_list(None) if payment_invoice_ids else []
     invoice_by_id = {invoice["id"]: invoice for invoice in invoices}
-    if not invoice_by_id:
-        return other_balance_rows + advance_rows
 
-    return other_balance_rows + advance_rows + [
+    invoice_payment_rows = [
         {
             "id": payment.get("id"),
             "invoice_id": payment.get("invoice_id"),
             "date": payment.get("date"),
-            "amount": r2(payment.get("amount", 0)),
+            "amount": payment_summary_amount(payment),
             "method": payment.get("method") or "",
             "receiving_on": payment.get("receiving_on") or "",
             "reference": payment.get("reference") or "",
@@ -7599,10 +7936,38 @@ async def get_express_payments(
             "invoice_number": payment.get("invoice_number") or invoice_by_id[payment["invoice_id"]].get("number") or "",
             "customer_name": payment.get("customer_name") or invoice_by_id[payment["invoice_id"]].get("customer_name") or "",
             "include_on_daily_report": True,
+            "archived_invoice": invoice_by_id[payment["invoice_id"]].get("archived") is True,
         }
         for payment in payments
-        if payment.get("invoice_id") in invoice_by_id and not payment.get("advance_allocation")
+        if payment.get("invoice_id") in invoice_by_id
+        and not payment.get("advance_allocation")
+        and not payment.get("advance_payment")
+        and not payment.get("other_balance_payment")
     ]
+    unlinked_payment_rows = [
+        {
+            "id": payment.get("id"),
+            "invoice_id": payment.get("invoice_id"),
+            "date": payment.get("date"),
+            "amount": payment_summary_amount(payment),
+            "method": payment.get("method") or "",
+            "receiving_on": payment.get("receiving_on") or "",
+            "reference": payment.get("reference") or "",
+            "notes": payment.get("notes") or "",
+            "invoice_number": payment.get("invoice_number") or "Invoice unavailable",
+            "customer_name": payment.get("customer_name") or "",
+            "include_on_daily_report": True,
+            "invoice_missing": True,
+        }
+        for payment in payments
+        if payment.get("invoice_id")
+        and payment.get("invoice_id") not in invoice_by_id
+        and payment.get("express") is True
+        and not payment.get("advance_allocation")
+        and not payment.get("advance_payment")
+        and not payment.get("other_balance_payment")
+    ]
+    return other_balance_rows + advance_rows + invoice_payment_rows + unlinked_payment_rows
 
 class PaymentDailyReportInclusionIn(BaseModel):
     included: bool

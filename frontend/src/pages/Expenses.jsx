@@ -4,7 +4,7 @@ import { api, apiError } from "@/lib/api";
 import { fmtMoney, fmtDate, fmtDateTime, today } from "@/lib/format";
 import { useAuth } from "@/context/AuthContext";
 import { Card, Btn, Input, Select, Badge, Modal, PageHeader, Empty } from "@/components/common";
-import { Banknote, Download, Eye, Plus, TrendingUp, TrendingDown, Wallet, Trash2, Pencil } from "lucide-react";
+import { Banknote, Download, Eye, FileText, Plus, TrendingUp, TrendingDown, Wallet, Trash2, Pencil } from "lucide-react";
 import { downloadMonthlyExpenseReportPdf } from "@/lib/monthlyExpenseReportPdf.mjs";
 
 const CATS = ["Factory Expenses", "General", "Materials", "Diesel", "Salaries", "Rent", "Vehicle", "Maintenance", "Other"];
@@ -59,6 +59,12 @@ export default function Expenses() {
   const [reportMonth, setReportMonth] = useState(() => today().slice(0, 7));
   const [dateFilter, setDateFilter] = useState("");
   const [q, setQ] = useState("");
+  const [expenseSummaryOpen, setExpenseSummaryOpen] = useState(false);
+  const [expenseSummaryStartDate, setExpenseSummaryStartDate] = useState(today());
+  const [expenseSummaryEndDate, setExpenseSummaryEndDate] = useState(today());
+  const [expenseSummary, setExpenseSummary] = useState(null);
+  const [expenseSummaryLoading, setExpenseSummaryLoading] = useState(false);
+  const [expenseSummaryError, setExpenseSummaryError] = useState("");
   const [busy, setBusy] = useState(false);
   const [downloadingReport, setDownloadingReport] = useState(false);
   const [pendingAction, setPendingAction] = useState(null);
@@ -79,6 +85,45 @@ export default function Expenses() {
     api.get("/reports/profit").then(setReport); api.get("/reports/costs").then(setCosts);
   };
   useEffect(() => { load(); api.get("/vehicles").then(setVehicles); }, []);
+
+  useEffect(() => {
+    if (!expenseSummaryOpen) return undefined;
+    if (
+      !expenseSummaryStartDate
+      || !expenseSummaryEndDate
+      || expenseSummaryStartDate > expenseSummaryEndDate
+    ) {
+      setExpenseSummary(null);
+      setExpenseSummaryError(
+        !expenseSummaryStartDate || !expenseSummaryEndDate
+          ? "Select both dates to view the summary."
+          : "Start date cannot be after end date.",
+      );
+      setExpenseSummaryLoading(false);
+      return undefined;
+    }
+
+    let active = true;
+    setExpenseSummary(null);
+    setExpenseSummaryLoading(true);
+    setExpenseSummaryError("");
+    api.getUncached("/expenses/summary", {
+      start_date: expenseSummaryStartDate,
+      end_date: expenseSummaryEndDate,
+    })
+      .then((result) => {
+        if (active) setExpenseSummary(result);
+      })
+      .catch((error) => {
+        if (!active) return;
+        setExpenseSummary(null);
+        setExpenseSummaryError(apiError(error));
+      })
+      .finally(() => {
+        if (active) setExpenseSummaryLoading(false);
+      });
+    return () => { active = false; };
+  }, [expenseSummaryOpen, expenseSummaryStartDate, expenseSummaryEndDate]);
 
   const filtered = useMemo(() => (list || []).filter((e) => (
     (!cat || e.category === cat)
@@ -217,6 +262,17 @@ export default function Expenses() {
           >
             <Download size={16} /> {downloadingReport ? "Preparing..." : "Monthly Expenses PDF"}
           </Btn>
+          <Btn
+            variant="outline"
+            onClick={() => {
+              setExpenseSummaryStartDate(today());
+              setExpenseSummaryEndDate(today());
+              setExpenseSummary(null);
+              setExpenseSummaryError("");
+              setExpenseSummaryOpen(true);
+            }}
+            data-testid="expense-summary-open"
+          ><FileText size={16} /> Expense Summary</Btn>
           <Btn onClick={() => setModal(blank())} data-testid="add-expense-btn"><Plus size={16} /> Add Expense</Btn>
         </div>
       </PageHeader>
@@ -276,6 +332,92 @@ export default function Expenses() {
           </div>
         )}
       </Card>
+
+      <Modal
+        open={expenseSummaryOpen}
+        onClose={() => setExpenseSummaryOpen(false)}
+        title="Expense Summary"
+        wide
+      >
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-end gap-3">
+            <Input
+              label="From"
+              type="date"
+              value={expenseSummaryStartDate}
+              onChange={(event) => setExpenseSummaryStartDate(event.target.value)}
+              data-testid="expense-summary-start-date"
+            />
+            <Input
+              label="To"
+              type="date"
+              min={expenseSummaryStartDate || undefined}
+              value={expenseSummaryEndDate}
+              onChange={(event) => setExpenseSummaryEndDate(event.target.value)}
+              data-testid="expense-summary-end-date"
+            />
+          </div>
+          <p className="text-xs text-slate-500">
+            Sums active records in Expenses only. Voided and archived records are excluded; other cost modules are not added.
+          </p>
+          {expenseSummaryError && <p className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">{expenseSummaryError}</p>}
+          {expenseSummaryLoading ? (
+            <p className="py-8 text-center text-sm text-slate-400" role="status">Loading expense summary...</p>
+          ) : expenseSummary && (
+            <>
+              {expenseSummary.status === "incomplete" && (
+                <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800" role="status">
+                  The total is unavailable because {expenseSummary.missing_amount_count} expense record(s) have no valid amount.
+                </p>
+              )}
+              <div className="flex flex-wrap gap-3">
+                <div className="rounded-lg bg-slate-50 px-4 py-2">
+                  <p className="text-xs text-slate-500">Active expenses in period</p>
+                  <p className="font-mono font-bold text-slate-800" data-testid="expense-summary-count">
+                    {expenseSummary.expense_count.toLocaleString()}
+                  </p>
+                </div>
+                <div className="rounded-lg bg-orange-50 px-4 py-2">
+                  <p className="text-xs text-slate-500">Expense value · ZAR</p>
+                  <p className="font-mono font-bold text-orange-700" data-testid="expense-summary-total">
+                    {expenseSummary.status === "incomplete" ? "Unavailable" : fmtMoney(expenseSummary.total_value)}
+                  </p>
+                </div>
+              </div>
+              {expenseSummary.expenses.length === 0 ? (
+                <Empty icon={Banknote} title="No active expenses in this period" />
+              ) : (
+                <div className="overflow-x-auto rounded-lg border border-border">
+                  <table className="w-full text-sm">
+                    <thead className="bg-slate-50 text-left text-xs text-slate-500">
+                      <tr>
+                        <th className="px-3 py-2">Date</th>
+                        <th className="px-3 py-2">Description</th>
+                        <th className="px-3 py-2">Category</th>
+                        <th className="px-3 py-2">Reference</th>
+                        <th className="px-3 py-2 text-right">Amount · ZAR</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {expenseSummary.expenses.map((expense) => (
+                        <tr key={expense.id} className="border-t border-border/60">
+                          <td className="px-3 py-2">{fmtDate(expense.date)}</td>
+                          <td className="px-3 py-2">{expense.description || "—"}</td>
+                          <td className="px-3 py-2">{expense.category}</td>
+                          <td className="px-3 py-2">{expense.reference || expense.source_key || "—"}</td>
+                          <td className="px-3 py-2 text-right font-mono font-semibold">
+                            {expense.amount == null ? "Unavailable" : fmtMoney(expense.amount)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </Modal>
 
       <Modal open={!!viewExpense} onClose={() => setViewExpense(null)} title="Expense Details">
         {viewExpense && <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-4 text-sm">

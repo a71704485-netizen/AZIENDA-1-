@@ -271,12 +271,20 @@ export default function GRV() {
   const [intercompanyInvoicesLoading, setIntercompanyInvoicesLoading] = useState(true);
   const [selectedIntercompanyInvoice, setSelectedIntercompanyInvoice] = useState(null);
   const [filters, setFilters] = useState({ date_from: "", date_to: "", supplier_id: "", status: "" });
+  const [grvSummaryOpen, setGrvSummaryOpen] = useState(false);
+  const [grvSummaryStartDate, setGrvSummaryStartDate] = useState(today());
+  const [grvSummaryEndDate, setGrvSummaryEndDate] = useState(today());
+  const [grvSummary, setGrvSummary] = useState(null);
+  const [grvSummaryLoading, setGrvSummaryLoading] = useState(false);
+  const [grvSummaryError, setGrvSummaryError] = useState("");
   const [draft, setDraft] = useState(null);
   const [viewTarget, setViewTarget] = useState(null);
   const [scanReceivingMode, setScanReceivingMode] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [recalculatingTotals, setRecalculatingTotals] = useState(false);
+  const [rawValuePreview, setRawValuePreview] = useState(null);
+  const [applyingRawValueChanges, setApplyingRawValueChanges] = useState(false);
   const [correctingPrices, setCorrectingPrices] = useState(false);
   const [selectedGRVIds, setSelectedGRVIds] = useState([]);
   const [saving, setSaving] = useState(false);
@@ -324,6 +332,49 @@ export default function GRV() {
   useEffect(() => {
     refresh();
   }, [refresh]);
+
+  useEffect(() => {
+    if (!grvSummaryOpen) return undefined;
+    if (
+      !grvSummaryStartDate
+      || !grvSummaryEndDate
+      || grvSummaryStartDate > grvSummaryEndDate
+    ) {
+      setGrvSummary(null);
+      setGrvSummaryError(
+        !grvSummaryStartDate || !grvSummaryEndDate
+          ? "Select both dates to view the summary."
+          : "Start date cannot be after end date.",
+      );
+      setGrvSummaryLoading(false);
+      return undefined;
+    }
+
+    let active = true;
+    setGrvSummary(null);
+    setGrvSummaryLoading(true);
+    setGrvSummaryError("");
+    api.getUncached("/grvs/summary", {
+      start_date: grvSummaryStartDate,
+      end_date: grvSummaryEndDate,
+    })
+      .then((result) => {
+        if (active) setGrvSummary(result);
+      })
+      .catch((error) => {
+        if (!active) return;
+        setGrvSummary(null);
+        setGrvSummaryError(apiError(error));
+      })
+      .finally(() => {
+        if (active) setGrvSummaryLoading(false);
+      });
+    return () => { active = false; };
+  }, [grvSummaryOpen, grvSummaryStartDate, grvSummaryEndDate]);
+
+  useEffect(() => {
+    setRawValuePreview(null);
+  }, [companyId]);
 
   useEffect(() => {
     loadIntercompanyInvoices();
@@ -887,6 +938,17 @@ export default function GRV() {
   return (
     <div className="space-y-5" data-testid="grv-page">
       <PageHeader title="Goods Received Vouchers" subtitle="Inspect supplier deliveries and post accepted quantities to the correct inventory">
+        <Btn
+          variant="outline"
+          onClick={() => {
+            setGrvSummaryStartDate(today());
+            setGrvSummaryEndDate(today());
+            setGrvSummary(null);
+            setGrvSummaryError("");
+            setGrvSummaryOpen(true);
+          }}
+          data-testid="grv-summary-open"
+        ><FileText size={16} /> GRV Summary</Btn>
         <Btn variant="outline" onClick={refresh} disabled={records === null} data-testid="grv-refresh"><RefreshCw size={16} /> Refresh</Btn>
         <Btn onClick={() => {
           setScanReceivingMode(false);
@@ -1094,6 +1156,108 @@ export default function GRV() {
         )}
       </Card>
       <p className="text-xs text-slate-500">GRVs are receiving documents only. They do not create supplier payments, expenses or Buying records. Document file attachments are not enabled in this deployment; delivery note numbers and notes remain available.</p>
+
+      <Modal
+        open={grvSummaryOpen}
+        onClose={() => setGrvSummaryOpen(false)}
+        title="GRV Summary"
+        wide
+      >
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-end gap-3">
+            <Input
+              label="From"
+              type="date"
+              value={grvSummaryStartDate}
+              onChange={(event) => setGrvSummaryStartDate(event.target.value)}
+              data-testid="grv-summary-start-date"
+            />
+            <Input
+              label="To"
+              type="date"
+              min={grvSummaryStartDate || undefined}
+              value={grvSummaryEndDate}
+              onChange={(event) => setGrvSummaryEndDate(event.target.value)}
+              data-testid="grv-summary-end-date"
+            />
+          </div>
+          <p className="text-xs text-slate-500">
+            Totals include completed, partially received and discrepancy GRVs using the recorded Total Including VAT. Other statuses are excluded; GRVs without a valid recorded total require manual review.
+          </p>
+          {grvSummaryError && <p className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">{grvSummaryError}</p>}
+          {grvSummaryLoading ? (
+            <p className="py-8 text-center text-sm text-slate-400" role="status">Loading GRV summary...</p>
+          ) : grvSummary && (
+            <>
+              {grvSummary.status === "incomplete" && (
+                <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800" role="status">
+                  The total is unavailable because {grvSummary.manual_review_count} confirmed GRV(s) do not have a valid recorded Total Including VAT.
+                </p>
+              )}
+              <div className="flex flex-wrap gap-3">
+                <div className="rounded-lg bg-slate-50 px-4 py-2">
+                  <p className="text-xs text-slate-500">Confirmed GRVs in period</p>
+                  <p className="font-mono font-bold text-slate-800" data-testid="grv-summary-count">
+                    {grvSummary.grv_count.toLocaleString()}
+                  </p>
+                </div>
+                <div className="rounded-lg bg-emerald-50 px-4 py-2">
+                  <p className="text-xs text-slate-500">GRV value incl. VAT · ZAR</p>
+                  <p className="font-mono font-bold text-emerald-700" data-testid="grv-summary-total">
+                    {grvSummary.status === "incomplete" ? "Unavailable" : fmtMoney(grvSummary.total_value)}
+                  </p>
+                </div>
+                {grvSummary.excluded_status_count > 0 && (
+                  <div className="rounded-lg bg-slate-50 px-4 py-2">
+                    <p className="text-xs text-slate-500">Other statuses excluded</p>
+                    <p className="font-mono font-bold text-slate-700" data-testid="grv-summary-excluded-count">
+                      {grvSummary.excluded_status_count.toLocaleString()}
+                    </p>
+                  </div>
+                )}
+              </div>
+              {grvSummary.grvs.length === 0 ? (
+                <Empty title="No confirmed GRVs in this period" />
+              ) : (
+                <div className="overflow-x-auto rounded-lg border border-border">
+                  <table className="w-full text-sm">
+                    <thead className="bg-slate-50 text-left text-xs text-slate-500">
+                      <tr>
+                        <th className="px-3 py-2">GRV</th>
+                        <th className="px-3 py-2">Received date</th>
+                        <th className="px-3 py-2">Supplier</th>
+                        <th className="px-3 py-2">Purpose</th>
+                        <th className="px-3 py-2">Status</th>
+                        <th className="px-3 py-2 text-right">Total incl. VAT · ZAR</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {grvSummary.grvs.map((grv) => (
+                        <tr key={grv.id} className="border-t border-border/60">
+                          <td className="px-3 py-2 font-mono">{grv.grv_number || grv.id}</td>
+                          <td className="px-3 py-2">{fmtDate(grv.received_date)}</td>
+                          <td className="px-3 py-2">{grv.supplier_name || "—"}</td>
+                          <td className="px-3 py-2">
+                            {grv.purpose === "raw_material"
+                              ? "Raw material"
+                              : grv.purpose === "selling"
+                                ? "Selling stock"
+                                : grv.purpose || "Unknown"}
+                          </td>
+                          <td className="px-3 py-2">{statusLabel(grv.status)}</td>
+                          <td className="px-3 py-2 text-right font-mono font-semibold">
+                            {grv.manual_review_required ? "Manual review" : fmtMoney(grv.total_including_vat)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </Modal>
 
       <Modal
         open={!!selectedIntercompanyInvoice}

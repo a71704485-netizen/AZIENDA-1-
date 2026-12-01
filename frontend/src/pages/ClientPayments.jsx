@@ -53,9 +53,9 @@ export default function ClientPayments({ express = false }) {
   const [expressPayments, setExpressPayments] = useState([]);
   const [expressPaymentsLoading, setExpressPaymentsLoading] = useState(false);
   const [expressPaymentsError, setExpressPaymentsError] = useState("");
-  const [combinedExpressPayments, setCombinedExpressPayments] = useState([]);
-  const [combinedExpressPaymentsLoading, setCombinedExpressPaymentsLoading] = useState(false);
-  const [combinedExpressPaymentsError, setCombinedExpressPaymentsError] = useState("");
+  const [paymentReconciliation, setPaymentReconciliation] = useState(null);
+  const [paymentReconciliationLoading, setPaymentReconciliationLoading] = useState(false);
+  const [paymentReconciliationError, setPaymentReconciliationError] = useState("");
 
   const loadCustomers = () => Promise.all([
     api.get("/customers"),
@@ -133,39 +133,39 @@ export default function ClientPayments({ express = false }) {
   ]);
 
   useEffect(() => {
-    if (!expressPaymentsSummaryOpen || express) return undefined;
+    if (!expressPaymentsSummaryOpen) return undefined;
     if (paymentsSummaryMode === "range" && (
       !paymentsSummaryStartDate
       || !paymentsSummaryEndDate
       || paymentsSummaryStartDate > paymentsSummaryEndDate
     )) {
-      setCombinedExpressPayments([]);
-      setCombinedExpressPaymentsError("");
-      setCombinedExpressPaymentsLoading(false);
+      setPaymentReconciliation(null);
+      setPaymentReconciliationError("");
+      setPaymentReconciliationLoading(false);
       return undefined;
     }
 
     let active = true;
-    setCombinedExpressPaymentsLoading(true);
-    setCombinedExpressPaymentsError("");
+    setPaymentReconciliation(null);
+    setPaymentReconciliationLoading(true);
+    setPaymentReconciliationError("");
     const params = paymentsSummaryMode === "range"
       ? { start_date: paymentsSummaryStartDate, end_date: paymentsSummaryEndDate }
       : { payment_date: expressPaymentsDate };
-    api.getUncached("/express-payments", params)
-      .then((records) => {
-        if (active) setCombinedExpressPayments(records);
+    api.getUncached("/payments/summary/combined", params)
+      .then((result) => {
+        if (active) setPaymentReconciliation(result);
       })
       .catch((error) => {
         if (!active) return;
-        setCombinedExpressPayments([]);
-        setCombinedExpressPaymentsError(apiError(error));
+        setPaymentReconciliation(null);
+        setPaymentReconciliationError(apiError(error));
       })
       .finally(() => {
-        if (active) setCombinedExpressPaymentsLoading(false);
+        if (active) setPaymentReconciliationLoading(false);
       });
     return () => { active = false; };
   }, [
-    express,
     expressPaymentsSummaryOpen,
     expressPaymentsDate,
     paymentsSummaryMode,
@@ -342,13 +342,6 @@ export default function ClientPayments({ express = false }) {
     }
   };
 
-  const expressPaymentsTotal = expressPayments.reduce((total, record) => total + toCents(record.amount), 0) / 100;
-  const combinedExpressPaymentsTotal = combinedExpressPayments
-    .reduce((total, record) => total + toCents(record.amount), 0) / 100;
-  const combinedPaymentsTotal = expressPaymentsTotal + combinedExpressPaymentsTotal;
-  const expressPaymentsReportTotal = expressPayments
-    .reduce((total, record) => total + toCents(record.amount), 0) / 100;
-
   const mostUsedZone = (invoices, fallback) => {
     const counts = (invoices || []).reduce((result, invoice) => {
       if (!["void", "draft"].includes(invoice.status)) {
@@ -384,9 +377,9 @@ export default function ClientPayments({ express = false }) {
             setExpressPayments([]);
             setExpressPaymentsError("");
             setExpressPaymentsLoading(true);
-            setCombinedExpressPayments([]);
-            setCombinedExpressPaymentsError("");
-            setCombinedExpressPaymentsLoading(!express);
+            setPaymentReconciliation(null);
+            setPaymentReconciliationError("");
+            setPaymentReconciliationLoading(!express);
             setExpressPaymentsSummaryOpen(true);
           }}
           data-testid={express ? "express-payments-summary-open" : "payments-summary-open"}
@@ -703,42 +696,151 @@ export default function ClientPayments({ express = false }) {
                   {express ? "Express Website Payments" : "Clients Payments and Balances"}
                   {" "}{paymentsSummaryMode === "day" ? "on this date" : "in this period"}
                 </p>
-                <p className="font-mono font-bold text-emerald-700" data-testid={express ? "express-payments-summary-total" : "payments-summary-total"}>{fmtMoney(expressPaymentsTotal)}</p>
+                <p className="font-mono font-bold text-emerald-700" data-testid={express ? "express-payments-summary-total" : "payments-summary-total"}>
+                  {paymentReconciliationLoading
+                    ? "Loading..."
+                    : paymentReconciliationError
+                      ? "Unavailable"
+                      : (express
+                        ? !paymentReconciliation?.can_view_express
+                        : !paymentReconciliation?.can_view_standard)
+                        ? "Restricted"
+                        : paymentReconciliation?.status !== "complete"
+                          || paymentReconciliation?.breakdown_status !== "complete"
+                          ? "Unavailable"
+                          : fmtMoney(express
+                            ? paymentReconciliation.express_total
+                            : paymentReconciliation.standard_total)}
+                </p>
               </div>
               {!express && <>
                 <div className="rounded-lg bg-blue-50 px-4 py-2">
                   <p className="text-xs text-slate-500">Express Website Payments and Balances</p>
                   <p className="font-mono font-bold text-blue-700" data-testid="combined-express-payments-total">
-                    {combinedExpressPaymentsLoading
+                    {paymentReconciliationLoading
                       ? "Loading..."
-                      : combinedExpressPaymentsError
+                      : paymentReconciliationError
                         ? "Unavailable"
-                        : fmtMoney(combinedExpressPaymentsTotal)}
+                        : !paymentReconciliation?.can_view_express
+                          ? "Restricted"
+                          : paymentReconciliation?.status !== "complete"
+                          || paymentReconciliation?.breakdown_status !== "complete"
+                          ? "Unavailable"
+                          : fmtMoney(paymentReconciliation.express_total)}
+                  </p>
+                </div>
+                <div className="rounded-lg bg-amber-50 px-4 py-2">
+                  <p className="text-xs text-slate-500">Clients Payments and Balances</p>
+                  <p className="font-mono font-bold text-amber-700" data-testid="combined-standard-payments-total">
+                    {paymentReconciliationLoading
+                      ? "Loading..."
+                      : paymentReconciliationError
+                        ? "Unavailable"
+                        : !paymentReconciliation?.can_view_standard
+                          ? "Restricted"
+                          : paymentReconciliation?.status !== "complete"
+                          || paymentReconciliation?.breakdown_status !== "complete"
+                          ? "Unavailable"
+                          : fmtMoney(paymentReconciliation.standard_total)}
                   </p>
                 </div>
                 <div className="rounded-lg bg-violet-50 px-4 py-2">
                   <p className="text-xs text-slate-500">Combined payments total</p>
                   <p className="font-mono font-bold text-violet-700" data-testid="combined-payments-total">
-                    {expressPaymentsLoading || combinedExpressPaymentsLoading
+                    {paymentReconciliationLoading
                       ? "Loading..."
-                      : expressPaymentsError || combinedExpressPaymentsError
+                      : paymentReconciliationError
                         ? "Unavailable"
-                        : fmtMoney(combinedPaymentsTotal)}
+                        : !paymentReconciliation?.can_view_combined
+                          ? "Restricted"
+                        : paymentReconciliation?.status !== "complete"
+                          ? "Unavailable"
+                          : fmtMoney(paymentReconciliation.total_value)}
                   </p>
                 </div>
               </>}
               {express && <div className="rounded-lg bg-blue-50 px-4 py-2">
                 <p className="text-xs text-slate-500">Automatically included in Daily Report</p>
-                <p className="font-mono font-bold text-blue-700" data-testid="express-payments-report-total">{fmtMoney(expressPaymentsReportTotal)}</p>
+                <p className="font-mono font-bold text-blue-700" data-testid="express-payments-report-total">
+                  {paymentReconciliationLoading
+                    ? "Loading..."
+                    : paymentReconciliationError
+                      ? "Unavailable"
+                      : !paymentReconciliation?.can_view_express
+                        ? "Restricted"
+                        : paymentReconciliation?.status !== "complete"
+                          || paymentReconciliation?.breakdown_status !== "complete"
+                          ? "Unavailable"
+                          : fmtMoney(paymentReconciliation.express_total)}
+                </p>
               </div>}
             </div>
           </div>
 
           {expressPaymentsError && <p className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">{expressPaymentsError}</p>}
-          {!express && combinedExpressPaymentsError && (
+          {paymentReconciliationError && (
             <p className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">
-              Express Website payments could not be loaded, so the combined total is unavailable: {combinedExpressPaymentsError}
+              Payment reconciliation could not be loaded: {paymentReconciliationError}
             </p>
+          )}
+          {paymentReconciliation?.status === "incomplete" && (
+            <p className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">
+              {paymentReconciliation.invalid_amount_count > 0
+                ? `Payment total unavailable: ${paymentReconciliation.invalid_amount_count} payment(s) have no valid amount.`
+                : paymentReconciliation.incomplete_reason}
+            </p>
+          )}
+          {paymentReconciliation?.breakdown_status === "incomplete" && (
+            <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800" role="status">
+              {paymentReconciliation.unclassified_count > 0
+                ? paymentReconciliation.unclassified_included
+                  ? paymentReconciliation.unclassified_total == null
+                    ? `${paymentReconciliation.unclassified_count} payment(s) with missing invoice/type links are counted, but their amount total is unavailable.`
+                    : `${paymentReconciliation.unclassified_count} payment(s) with missing invoice/type links are included in the combined total (${fmtMoney(paymentReconciliation.unclassified_total)}), but cannot be assigned to Clients or Express.`
+                  : `${paymentReconciliation.unclassified_count} unclassified payment(s) cannot be included within this account's permitted payment scope.`
+                : `${paymentReconciliation.type_mismatch_count} payment(s) have an invoice type that conflicts with their recorded payment type; category totals are unavailable.`}
+            </p>
+          )}
+          {paymentReconciliation?.archived_invoice_payment_count > 0 && (
+            <p className="rounded-md border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-800" role="status">
+              The combined total includes {paymentReconciliation.archived_invoice_payment_count} active payment(s) linked to archived invoices.
+            </p>
+          )}
+          {paymentReconciliation?.excluded_advance_allocation_count > 0 && (
+            <p className="text-xs text-slate-500" role="status">
+              {paymentReconciliation.excluded_advance_allocation_count} advance allocation(s) are excluded because the original advance payment is counted once.
+            </p>
+          )}
+          {paymentReconciliation?.unclassified_payments?.length > 0 && (
+            <div className="overflow-x-auto rounded-lg border border-amber-200" role="region" aria-label="Unclassified payment records">
+              <p className="bg-amber-50 px-3 py-2 text-sm font-semibold text-amber-900">
+                Unclassified records included in the combined total
+              </p>
+              <table className="w-full text-sm">
+                <thead className="bg-slate-50 text-left text-xs text-slate-500">
+                  <tr>
+                    <th className="px-3 py-2">Date</th>
+                    <th className="px-3 py-2">Client</th>
+                    <th className="px-3 py-2">Reference</th>
+                    <th className="px-3 py-2">Record ID</th>
+                    <th className="px-3 py-2 text-right">Amount</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {paymentReconciliation.unclassified_payments.map((record) => (
+                    <tr key={record.id} className="border-t border-border/60">
+                      <td className="px-3 py-2">{fmtDate(record.date) || "—"}</td>
+                      <td className="px-3 py-2">{record.customer_name || "—"}</td>
+                      <td className="px-3 py-2">{record.reference || record.invoice_number || "—"}</td>
+                      <td className="px-3 py-2 font-mono text-xs">{record.id || "—"}</td>
+                      <td className="whitespace-nowrap px-3 py-2 text-right font-mono font-semibold">
+                        {record.amount == null ? "Unavailable" : fmtMoney(record.amount)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
           {expressPaymentsLoading ? (
             <p className="py-8 text-center text-sm text-slate-400" role="status">Loading payments...</p>
@@ -760,10 +862,16 @@ export default function ClientPayments({ express = false }) {
                   {expressPayments.map((record) => (
                     <tr key={record.id} className="border-t border-border/60">
                       <td className="px-3 py-2 font-semibold text-slate-800">{record.customer_name || "—"}</td>
-                      <td className="px-3 py-2">{record.invoice_number || "—"}</td>
+                      <td className="px-3 py-2">
+                        {record.invoice_number || "—"}
+                        {record.archived_invoice && <span className="ml-1 text-xs text-amber-700">(archived)</span>}
+                        {record.invoice_missing && <span className="ml-1 text-xs text-amber-700">(invoice unavailable)</span>}
+                      </td>
                       <td className="px-3 py-2">{record.method || "—"}</td>
                       <td className="px-3 py-2 text-slate-500">{[record.reference, record.notes].filter(Boolean).join(" · ") || "—"}</td>
-                      <td className="whitespace-nowrap px-3 py-2 text-right font-mono font-semibold text-emerald-700">{fmtMoney(record.amount)}</td>
+                      <td className="whitespace-nowrap px-3 py-2 text-right font-mono font-semibold text-emerald-700">
+                        {record.amount == null ? "Unavailable" : fmtMoney(record.amount)}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
