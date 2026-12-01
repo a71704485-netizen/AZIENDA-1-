@@ -96,6 +96,7 @@ def test_custom_hours_after_17_are_paid_at_twenty_one_rand_per_hour(monkeypatch)
         "piece_production": [],
         "salary_advances": [],
         "salary_cuts": [],
+        "deleted_employees": [],
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
@@ -699,6 +700,7 @@ def test_missing_monthly_salary_is_not_replaced_by_a_weekly_default_and_unmatche
         "piece_production": [],
         "salary_advances": [],
         "salary_cuts": [],
+        "deleted_employees": [],
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
@@ -717,6 +719,173 @@ def test_missing_monthly_salary_is_not_replaced_by_a_weekly_default_and_unmatche
         "date": "2026-11-03",
         "status": "Present",
     }]
+
+
+def test_salary_report_resolves_unique_employee_name_references_in_memory(monkeypatch):
+    employee = {
+        "id": "employee-current",
+        "name": "Worker One",
+        "pay_mode": "standard",
+        "weekly_salary": 600,
+        "active": True,
+    }
+    records = {
+        "employees": [employee],
+        "attendance": [{
+            "employee_id": "old-attendance-id",
+            "employee_name": "  WORKER   ONE ",
+            "date": "2026-11-03",
+            "status": "Present",
+        }],
+        "piece_production": [{
+            "employee_id": "old-piecework-id",
+            "employee_name": "Worker One",
+            "date": "2026-11-03",
+        }],
+        "salary_advances": [],
+        "salary_cuts": [],
+        "deleted_employees": [],
+    }
+
+    async def fake_listall(collection, *_args, **_kwargs):
+        return records[collection]
+
+    monkeypatch.setattr(server, "listall", fake_listall)
+    report = asyncio.run(server.salary_report("2026-11-02", "2026-11-07"))
+
+    assert report["unmatched_attendance_records"] == []
+    assert report["unmatched_piecework_records"] == []
+    assert report["resolved_attendance_reference_count"] == 1
+    assert report["resolved_piecework_reference_count"] == 1
+    assert len(report["employees"][0]["days"]) == 1
+
+
+def test_salary_report_does_not_guess_ambiguous_employee_name_matches(monkeypatch):
+    records = {
+        "employees": [
+            {"id": "employee-a", "name": "Worker One", "pay_mode": "standard", "weekly_salary": 600},
+            {"id": "employee-b", "name": " worker   one ", "pay_mode": "standard", "weekly_salary": 600},
+        ],
+        "attendance": [{
+            "employee_id": "old-id",
+            "employee_name": "Worker One",
+            "date": "2026-11-03",
+            "status": "Present",
+        }],
+        "piece_production": [],
+        "salary_advances": [],
+        "salary_cuts": [],
+        "deleted_employees": [],
+    }
+
+    async def fake_listall(collection, *_args, **_kwargs):
+        return records[collection]
+
+    monkeypatch.setattr(server, "listall", fake_listall)
+    report = asyncio.run(server.salary_report("2026-11-02", "2026-11-07"))
+
+    assert report["resolved_attendance_reference_count"] == 0
+    assert report["unmatched_attendance_records"][0]["employee_id"] == "old-id"
+
+
+def test_salary_report_prefers_explicit_merged_employee_reference(monkeypatch):
+    records = {
+        "employees": [
+            {"id": "employee-a", "name": "Worker One", "pay_mode": "standard", "weekly_salary": 600},
+            {"id": "employee-b", "name": "Worker One", "pay_mode": "standard", "weekly_salary": 600},
+        ],
+        "attendance": [{
+            "employee_id": "archived-employee",
+            "employee_name": "Worker One",
+            "date": "2026-11-03",
+            "status": "Present",
+        }],
+        "piece_production": [],
+        "salary_advances": [],
+        "salary_cuts": [],
+        "deleted_employees": [{
+            "id": "archived-employee",
+            "merged_into_employee_id": "employee-b",
+        }],
+    }
+
+    async def fake_listall(collection, *_args, **_kwargs):
+        return records[collection]
+
+    monkeypatch.setattr(server, "listall", fake_listall)
+    report = asyncio.run(server.salary_report("2026-11-02", "2026-11-07"))
+
+    assert report["unmatched_attendance_records"] == []
+    assert len(report["employees"][1]["days"]) == 1
+    assert report["employees"][0]["days"] == []
+
+
+def test_explicit_monthly_salary_without_monthly_rate_remains_incomplete(monkeypatch):
+    records = {
+        "employees": [{
+            "id": "employee-monthly",
+            "name": "Worker One",
+            "pay_mode": "monthly",
+            "weekly_salary": 5300,
+            "active": True,
+        }],
+        "attendance": [],
+        "piece_production": [],
+        "salary_advances": [],
+        "salary_cuts": [],
+    }
+
+    async def fake_listall(collection, *_args, **_kwargs):
+        return records[collection]
+
+    monkeypatch.setattr(server, "listall", fake_listall)
+    report = asyncio.run(server.salary_report("2026-11-02", "2026-11-07"))
+
+    assert report["employees"][0]["salary_rate_missing"] is True
+    assert report["employees"][0]["gross_salary"] == 0
+
+
+def test_salary_reference_resolution_stays_within_each_active_company(monkeypatch):
+    company_ids = (
+        server.DEFAULT_COMPANY_ID,
+        server.MANUFACTURING_COMPANY_ID,
+        server.WHOLESALERS_COMPANY_ID,
+        server.IMRAAN_PLASTICS_COMPANY_ID,
+    )
+    for company_id in company_ids:
+        employee = {
+            "id": f"employee-{company_id}",
+            "name": "Worker One",
+            "pay_mode": "standard",
+            "weekly_salary": 600,
+        }
+        records = {
+            "employees": [employee],
+            "attendance": [{
+                "employee_id": f"legacy-{company_id}",
+                "employee_name": "Worker One",
+                "date": "2026-11-03",
+                "status": "Present",
+            }],
+            "piece_production": [],
+            "salary_advances": [],
+            "salary_cuts": [],
+            "deleted_employees": [],
+        }
+
+        async def fake_listall(collection, *_args, **_kwargs):
+            assert server.active_company_id.get() == company_id
+            return records[collection]
+
+        monkeypatch.setattr(server, "listall", fake_listall)
+        token = server.active_company_id.set(company_id)
+        try:
+            report = asyncio.run(server.salary_report("2026-11-02", "2026-11-07"))
+        finally:
+            server.active_company_id.reset(token)
+
+        assert report["unmatched_attendance_records"] == []
+        assert report["employees"][0]["employee_id"] == employee["id"]
 
 
 def test_monthly_report_includes_manual_cuts_from_each_weekly_payroll(monkeypatch):

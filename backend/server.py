@@ -3857,7 +3857,7 @@ async def get_production_block_recipe_history(recipe_id: str, user=Depends(get_c
 
 
 async def _production_material_allocations(components, block_quantity):
-    rows = await listall("chemical_inventory", limit=5000)
+    rows = await listall("chemical_inventory", limit=None)
     remaining_by_id = {}
     allocations = []
     initial_by_component = []
@@ -4109,7 +4109,7 @@ async def record_block_production(body: BlockProductionIn, user=Depends(get_curr
                             movement = await db.stock_movements.find_one(
                                 {"dedupe_key": f"block-production:{record_id}"}, {"_id": 0},
                             )
-                            after_rows = await listall("chemical_inventory", limit=5000)
+                            after_rows = await listall("chemical_inventory", limit=None)
                             usage_lines = []
                             for index, component in enumerate(components):
                                 total_remaining = 0.0
@@ -5311,8 +5311,8 @@ async def customer_summary(
     elif invoice_type == "standard":
         invoice_query["invoice_type"] = {"$ne": "express"}
     invs, payment_records, orders, dels = await asyncio.gather(
-        listall("invoices", invoice_query, ("created_at", -1)),
-        listall("payments", {"customer_id": cid}, ("created_at", -1)),
+        listall("invoices", invoice_query, ("created_at", -1), limit=None),
+        listall("payments", {"customer_id": cid}, ("created_at", -1), limit=None),
         listall("orders", {"customer_id": cid, "archived": {"$ne": True}}, ("created_at", -1)),
         listall("deliveries", {"customer_id": cid, "archived": {"$ne": True}}, ("created_at", -1)),
     )
@@ -5322,10 +5322,10 @@ async def customer_summary(
             history_invoice_query["invoice_type"] = "express"
         elif invoice_type == "standard":
             history_invoice_query["invoice_type"] = {"$ne": "express"}
-        history_invoices = await listall("invoices", history_invoice_query, limit=10000)
+        history_invoices = await listall("invoices", history_invoice_query, limit=None)
         invoice_ids = [invoice["id"] for invoice in history_invoices]
         all_customer_payments = await listall(
-            "payments", {"customer_id": cid}, ("created_at", -1),
+            "payments", {"customer_id": cid}, ("created_at", -1), limit=None,
         )
         selected_express = express_only or invoice_type == "express"
         payment_records = [
@@ -5343,7 +5343,7 @@ async def customer_summary(
     other_balance_history = [
         p for p in await listall(
             "payments", {"customer_id": cid, "other_balance_payment": True},
-            ("created_at", -1),
+            ("created_at", -1), limit=None,
         )
         if bool(p.get("express")) == express_only
     ]
@@ -6036,7 +6036,7 @@ async def get_invoice(iid: str, user=Depends(get_current_user)):
     ):
         raise HTTPException(404, "Invoice not found")
     inv["status"] = derive_status(inv)
-    inv["payment_records"] = await listall("payments", {"invoice_id": iid}, ("created_at", -1))
+    inv["payment_records"] = await listall("payments", {"invoice_id": iid}, ("created_at", -1), limit=None)
     inv["has_share_link"] = bool(await db.invoice_share_links.find_one({"invoice_id": iid}, {"_id": 1}))
     return invoice_for_user(inv, user)
 
@@ -6262,7 +6262,7 @@ async def authorize_invoice_action(iid: str, body: InvoiceActionAuthorizationIn,
     return await create_invoice_action_authorization(iid, body.action, body.password, user, body.target_id)
 
 async def restore_invoice_stock(inv, user):
-    movements = await listall("stock_movements", {"invoice_id": inv["id"], "type": "invoice"})
+    movements = await listall("stock_movements", {"invoice_id": inv["id"], "type": "invoice"}, limit=None)
     quantities = {}
     for movement in movements:
         stock_id = movement["stock_id"]
@@ -6821,7 +6821,7 @@ async def update_invoice(iid: str, body: InvoiceIn, user=Depends(get_current_use
     if existing.get("status") == "draft" and rec.get("status") != "draft":
         await emit_workflow_event("invoice.issued", rec)
     rec["status"] = derive_status(rec)
-    rec["payment_records"] = await listall("payments", {"invoice_id": iid}, ("created_at", -1))
+    rec["payment_records"] = await listall("payments", {"invoice_id": iid}, ("created_at", -1), limit=None)
     return invoice_for_user(rec, user)
 
 
@@ -6999,7 +6999,11 @@ class AdvancePaymentApplyIn(BaseModel):
 
 async def recalc_invoice_payments(iid):
     inv = await db.invoices.find_one({"id": iid}, {"_id": 0})
-    pays = await listall("payments", {"invoice_id": iid, "reversed": {"$ne": True}, "archived": {"$ne": True}})
+    pays = await listall(
+        "payments",
+        {"invoice_id": iid, "reversed": {"$ne": True}, "archived": {"$ne": True}},
+        limit=None,
+    )
     inv["amount_paid"] = dsum(p.get("amount", 0) for p in pays)
     compute_invoice(inv)
     await db.invoices.update_one({"id": iid}, {"$set": {"amount_paid": inv["amount_paid"], "outstanding": inv["outstanding"], "updated_at": now_iso()}})
@@ -8127,7 +8131,7 @@ async def scan_product(body: ProductScanIn, user=Depends(get_current_user)):
 @api.get("/product-identification-stats")
 async def get_product_identification_stats(user=Depends(get_current_user)):
     company_id = user.get("_active_company_id") or DEFAULT_COMPANY_ID
-    stocks = await listall("stock", sort=("product", 1))
+    stocks = await listall("stock", sort=("product", 1), limit=None)
     identities = await base_db.product_identifications.find(
         {"company_id": company_id}, {"_id": 0}
     ).to_list(5000)
@@ -8213,7 +8217,7 @@ def mov_sign(m):
     return 1 if m["type"] in INC_TYPES else -1
 
 async def stock_current(s, session=None):
-    movs = await listall("stock_movements", {"stock_id": s["id"]}, session=session)
+    movs = await listall("stock_movements", {"stock_id": s["id"]}, limit=None, session=session)
     return apply_stock_movements(s, movs)
 
 
@@ -8242,7 +8246,7 @@ async def stock_movements_for_stock_ids(stock_ids):
     grouped = {stock_id: [] for stock_id in stock_ids}
     async for movement in cursor:
         stock_id = movement.get("stock_id")
-        if stock_id in grouped and len(grouped[stock_id]) < 5000:
+        if stock_id in grouped:
             grouped[stock_id].append(movement)
     return grouped
 
@@ -8454,7 +8458,7 @@ def allocate_fifo_batches(stock_id, opening_quantity, movements, requested_quant
 async def invoice_return_batch_allocations(invoice_id, stock_id, quantity):
     movements = await listall("stock_movements", {
         "invoice_id": invoice_id, "stock_id": stock_id, "type": "invoice",
-    })
+    }, limit=None)
     consumed = {}
     metadata = {}
     for movement in sorted(movements, key=lambda item: (str(item.get("created_at") or ""), str(item.get("id") or ""))):
@@ -8526,7 +8530,7 @@ def invoice_stock_size_key(value):
 
 
 async def invoice_stock_deductions(invoice, allow_empty=False):
-    stock_items = await listall("stock")
+    stock_items = await listall("stock", limit=None)
     stock_by_product_size = {}
     for stock in stock_items:
         key = (
@@ -8655,7 +8659,7 @@ async def post_invoice_stock_deductions(invoice, deductions, user):
                 "invoice_id": invoice["id"], "invoice_number": invoice["number"],
                 "batch_allocations": allocate_fifo_batches(
                     item["stock_id"], item["stock"].get("opening", 0),
-                    await listall("stock_movements", {"stock_id": item["stock_id"]}),
+                    await listall("stock_movements", {"stock_id": item["stock_id"]}, limit=None),
                     item["quantity"],
                 ),
             },
@@ -8663,7 +8667,7 @@ async def post_invoice_stock_deductions(invoice, deductions, user):
         await log_audit("stock_movement", movement["id"], "posted", user, after=movement)
 
 async def invoice_stock_changes(invoice):
-    movements = await listall("stock_movements", {"invoice_id": invoice["id"], "type": "invoice"})
+    movements = await listall("stock_movements", {"invoice_id": invoice["id"], "type": "invoice"}, limit=None)
     desired = {
         item["stock_id"]: item["quantity"]
         for item in await invoice_stock_deductions(invoice, allow_empty=bool(movements))
@@ -8722,7 +8726,7 @@ async def post_invoice_stock_changes(invoice, changes, stocks, user):
                 "batch_allocations": (
                     allocate_fifo_batches(
                         stock_id, stock.get("opening", 0),
-                        await listall("stock_movements", {"stock_id": stock_id}),
+                        await listall("stock_movements", {"stock_id": stock_id}, limit=None),
                         delta,
                     ) if delta > 0 else
                     await invoice_return_batch_allocations(invoice["id"], stock_id, abs(delta))
@@ -8733,7 +8737,7 @@ async def post_invoice_stock_changes(invoice, changes, stocks, user):
 
 @api.get("/stock")
 async def get_stock(user=Depends(get_current_user)):
-    items = await listall("stock", sort=("product", 1))
+    items = await listall("stock", sort=("product", 1), limit=None)
     movements_by_stock = await stock_movements_for_stock_ids([item["id"] for item in items])
     for s in items:
         apply_stock_movements(s, movements_by_stock.get(s["id"], []))
@@ -8790,7 +8794,7 @@ def same_stock_identity(stock, product, size, company_id):
 
 async def find_stock_by_identity(product, size, company_id, *, exclude_id=None):
     matches = [
-        item for item in await listall("stock")
+        item for item in await listall("stock", limit=None)
         if item.get("id") != exclude_id
         and same_stock_identity(item, product, size, company_id)
     ]
@@ -8912,7 +8916,7 @@ def daily_stock_movement_summary(movements):
 
 
 async def daily_stock_reconciliation_data(report_date):
-    stock_items = await listall("stock")
+    stock_items = await listall("stock", limit=None)
     specs = daily_stock_count_specs(stock_items)
     stock_ids = [
         stock["id"]
@@ -8920,7 +8924,7 @@ async def daily_stock_reconciliation_data(report_date):
         for stock in spec["records"]
     ]
     movements_by_stock = await stock_movements_for_stock_ids(stock_ids)
-    movements_today = await listall("stock_movements", {"date": report_date})
+    movements_today = await listall("stock_movements", {"date": report_date}, limit=None)
     pcs_out_records = await listall("stock_pcs_out", {"date": report_date})
     pcs_out_by_key = {}
     for record in pcs_out_records:
@@ -9045,7 +9049,7 @@ async def update_right_stock(user=Depends(get_current_user)):
 
     company_context = active_company_id.set(DEFAULT_COMPANY_ID)
     try:
-        initial_stocks = await listall("stock")
+        initial_stocks = await listall("stock", limit=None)
         initial_matches = {
             (product, size): [
                 stock for stock in initial_stocks
@@ -9059,7 +9063,7 @@ async def update_right_stock(user=Depends(get_current_user)):
             for stock in records
         })
         async with StockLock(initial_ids):
-            stocks = await listall("stock")
+            stocks = await listall("stock", limit=None)
             matches = {
                 (product, size): [
                     stock for stock in stocks
@@ -9179,14 +9183,14 @@ async def update_daily_stock_reconciliation(
                 "unexpected_count": len(unexpected),
             })
 
-        initial_stock_specs = daily_stock_count_specs(await listall("stock"))
+        initial_stock_specs = daily_stock_count_specs(await listall("stock", limit=None))
         existing_ids = sorted(
             stock["id"]
             for spec in initial_stock_specs
             for stock in spec["records"]
         )
         async with StockLock(existing_ids):
-            specs = daily_stock_count_specs(await listall("stock"))
+            specs = daily_stock_count_specs(await listall("stock", limit=None))
             current_ids = sorted(
                 stock["id"]
                 for spec in specs
@@ -9409,7 +9413,7 @@ async def delete_stock(sid: str, user=Depends(get_current_user)):
     stock = await db.stock.find_one({"id": sid}, {"_id": 0})
     if not stock:
         raise HTTPException(404, "Stock item not found")
-    movements = await listall("stock_movements", {"stock_id": sid})
+    movements = await listall("stock_movements", {"stock_id": sid}, limit=None)
     movement_ids = [movement["id"] for movement in movements if movement.get("id")]
     await db.stock_movements.delete_many({"stock_id": sid})
     if movement_ids:
@@ -9502,7 +9506,7 @@ async def reverse_movement(mid: str, body: ReasonIn, user=Depends(get_current_us
 
 @api.get("/stock/movements")
 async def get_movements(user=Depends(get_current_user)):
-    movements = await listall("stock_movements", sort=("created_at", -1))
+    movements = await listall("stock_movements", sort=("created_at", -1), limit=None)
     return movements if can_view_stock_costs(user) else redact_stock_costs(movements)
 
 # ---------------- Production ----------------
@@ -9914,7 +9918,7 @@ def is_monthly_fixed_salary_employee(employee):
         "".join(character if character.isalnum() else " " for character in (employee.get("name") or "")).split()
     ).upper()
     tokens = set(normalized_name.split())
-    return normalized_name in {"AMEENA", "AMINA", "MR YASEEN", "MR YASSINE"} or (
+    return normalized_name in {"AMEENA", "AMINA", "YASSINE", "MR YASEEN", "MR YASSINE"} or (
         "UNCLE" in tokens and bool(tokens & {"YASEEN", "YASSEN", "YASSINE", "YASIN"})
     )
 
@@ -10436,6 +10440,78 @@ async def delete_piece_production(record_id: str, user=Depends(get_current_user)
     )
     return {"ok": True}
 
+async def resolve_salary_employee_references(employees, attendance, piece_records):
+    def name_key(name):
+        return payroll_employee_name_key(name) if isinstance(name, str) else ""
+
+    employee_ids = {
+        employee.get("id") for employee in employees if employee.get("id")
+    }
+    unresolved_ids = {
+        record.get("employee_id")
+        for record in [*attendance, *piece_records]
+        if record.get("employee_id") and record.get("employee_id") not in employee_ids
+    }
+    deleted_aliases = {}
+    if unresolved_ids:
+        deleted_employees = await listall(
+            "deleted_employees",
+            {"id": {"$in": sorted(unresolved_ids)}},
+            limit=None,
+        )
+        deleted_aliases = {
+            employee["id"]: employee["merged_into_employee_id"]
+            for employee in deleted_employees
+            if employee.get("id")
+            and employee.get("merged_into_employee_id") in employee_ids
+        }
+
+    employee_ids_by_name = {}
+    for employee in employees:
+        employee_id = employee.get("id")
+        normalized_name = name_key(employee.get("name"))
+        if employee_id and normalized_name:
+            employee_ids_by_name.setdefault(normalized_name, set()).add(employee_id)
+
+    def resolve_records(records):
+        resolved_records = []
+        unmatched_records = []
+        resolved_count = 0
+        for record in records:
+            employee_id = record.get("employee_id")
+            resolved_id = (
+                employee_id if employee_id in employee_ids
+                else deleted_aliases.get(employee_id)
+            )
+            if resolved_id is None:
+                matches = employee_ids_by_name.get(
+                    name_key(record.get("employee_name")),
+                    set(),
+                )
+                if len(matches) == 1:
+                    resolved_id = next(iter(matches))
+            if resolved_id is None:
+                unmatched_records.append(record)
+                continue
+            if resolved_id != employee_id:
+                resolved_records.append({**record, "employee_id": resolved_id})
+                resolved_count += 1
+            else:
+                resolved_records.append(record)
+        return resolved_records, unmatched_records, resolved_count
+
+    attendance, unmatched_attendance, resolved_attendance_count = resolve_records(attendance)
+    piece_records, unmatched_piecework, resolved_piecework_count = resolve_records(piece_records)
+    return (
+        attendance,
+        piece_records,
+        unmatched_attendance,
+        unmatched_piecework,
+        resolved_attendance_count,
+        resolved_piecework_count,
+    )
+
+
 def salary_period_dates(start_date, end_date):
     try:
         start = date.fromisoformat(start_date)
@@ -10460,14 +10536,21 @@ async def salary_report(start_date, end_date, *, include_monthly_salaries=False)
     salary_period_dates(start_date, end_date)
     full_month_period = is_full_calendar_month(start_date, end_date)
     employees, attendance, piece_records, advances, cuts = await asyncio.gather(
-        listall("employees", sort=("name", 1)),
-        listall("attendance", {"date": {"$gte": start_date, "$lte": end_date}}, ("date", 1)),
-        listall("piece_production", {"date": {"$gte": start_date, "$lte": end_date}}, ("date", 1)),
-        listall("salary_advances", {"voided": {"$ne": True}}),
-        listall("salary_cuts", {"voided": {"$ne": True}}),
+        listall("employees", sort=("name", 1), limit=None),
+        listall("attendance", {"date": {"$gte": start_date, "$lte": end_date}}, ("date", 1), limit=None),
+        listall("piece_production", {"date": {"$gte": start_date, "$lte": end_date}}, ("date", 1), limit=None),
+        listall("salary_advances", {"voided": {"$ne": True}}, limit=None),
+        listall("salary_cuts", {"voided": {"$ne": True}}, limit=None),
     )
     result = []
-    employee_ids = {employee.get("id") for employee in employees}
+    (
+        attendance,
+        piece_records,
+        unmatched_attendance_source,
+        unmatched_piecework_source,
+        resolved_attendance_count,
+        resolved_piecework_count,
+    ) = await resolve_salary_employee_references(employees, attendance, piece_records)
     unmatched_attendance_records = [
         {
             "employee_id": record.get("employee_id"),
@@ -10475,8 +10558,15 @@ async def salary_report(start_date, end_date, *, include_monthly_salaries=False)
             "date": record.get("date", ""),
             "status": record.get("status", ""),
         }
-        for record in attendance
-        if record.get("employee_id") not in employee_ids
+        for record in unmatched_attendance_source
+    ]
+    unmatched_piecework_records = [
+        {
+            "employee_id": record.get("employee_id"),
+            "employee_name": record.get("employee_name", ""),
+            "date": record.get("date", ""),
+        }
+        for record in unmatched_piecework_source
     ]
     for employee in employees:
         is_piece_paid = is_piece_paid_employee(employee)
@@ -10487,6 +10577,16 @@ async def salary_report(start_date, end_date, *, include_monthly_salaries=False)
             day=calendar.monthrange(payroll_month_start.year, payroll_month_start.month)[1]
         )
         monthly_salary = employee.get("monthly_salary") if is_monthly_fixed else None
+        salary_rate_source = "monthly_salary" if monthly_salary is not None else None
+        if (
+            is_monthly_fixed
+            and monthly_salary is None
+            and employee.get("pay_mode") is None
+            and employee.get("weekly_salary") is not None
+            and D(employee.get("weekly_salary")) > 0
+        ):
+            monthly_salary = r2(employee["weekly_salary"])
+            salary_rate_source = "legacy_weekly_salary"
         configured_hourly_rate = employee.get("hourly_rate")
         hourly_rate = float(configured_hourly_rate) if configured_hourly_rate else 0
         weekly_salary = employee.get("weekly_salary") if not is_piece_paid and not is_monthly_fixed else None
@@ -10500,8 +10600,13 @@ async def salary_report(start_date, end_date, *, include_monthly_salaries=False)
             and D(configured_hourly_rate) > 0
         ):
             weekly_salary = r2(D(hourly_rate) * D(8) * D(STANDARD_PAID_DAYS_PER_WEEK))
+            salary_rate_source = "hourly_rate"
         if weekly_salary is not None and D(weekly_salary) <= 0:
             weekly_salary = None
+        elif weekly_salary is not None and not is_monthly_fixed and not is_piece_paid:
+            salary_rate_source = "weekly_salary"
+        elif is_piece_paid:
+            salary_rate_source = "piecework"
         if not is_piece_paid and not is_monthly_fixed:
             if weekly_salary is not None:
                 hourly_rate = float(
@@ -10740,6 +10845,7 @@ async def salary_report(start_date, end_date, *, include_monthly_salaries=False)
             "monthly_salary": monthly_salary,
             "pay_frequency": "piece" if is_piece_paid else ("monthly_fixed" if is_monthly_fixed else "weekly_fixed"),
             "salary_rate_missing": salary_rate_missing,
+            "salary_rate_source": salary_rate_source,
             "is_full_month_period": full_month_period,
             "hours_per_week": hours_per_week, "work_days_per_week": work_days_per_week,
             "pay_type": "piece" if is_piece_paid else "hourly",
@@ -10774,20 +10880,51 @@ async def salary_report(start_date, end_date, *, include_monthly_salaries=False)
         "end_date": end_date,
         "employees": result,
         "unmatched_attendance_records": unmatched_attendance_records,
+        "unmatched_piecework_records": unmatched_piecework_records,
+        "resolved_attendance_reference_count": resolved_attendance_count,
+        "resolved_piecework_reference_count": resolved_piecework_count,
+    }
+
+
+async def salary_cost_summary_for_period(start_date, end_date):
+    period_start = date.fromisoformat(str(start_date)[:10])
+    period_end = date.fromisoformat(str(end_date)[:10])
+    report = await salary_report(period_start.isoformat(), period_end.isoformat())
+    employees = report["employees"]
+    missing_rate_count = sum(
+        bool(employee.get("salary_rate_missing"))
+        for employee in employees
+        if employee.get("active", True) or employee.get("days") or employee.get("piece_days")
+    )
+    unmatched_attendance_count = len(report.get("unmatched_attendance_records") or [])
+    unmatched_piecework_count = len(report.get("unmatched_piecework_records") or [])
+    return {
+        "value": r2(sum(
+            (
+                D(salary_amount_for_period(employee, period_start, period_end))
+                for employee in employees
+            ),
+            Decimal("0"),
+        )),
+        "status": (
+            "incomplete"
+            if missing_rate_count or unmatched_attendance_count or unmatched_piecework_count
+            else "available"
+        ),
+        "missing_rate_count": missing_rate_count,
+        "unmatched_attendance_count": unmatched_attendance_count,
+        "unmatched_piecework_count": unmatched_piecework_count,
+        "resolved_attendance_reference_count": report.get(
+            "resolved_attendance_reference_count", 0,
+        ),
+        "resolved_piecework_reference_count": report.get(
+            "resolved_piecework_reference_count", 0,
+        ),
     }
 
 
 async def salary_cost_for_period(start_date, end_date):
-    period_start = date.fromisoformat(str(start_date)[:10])
-    period_end = date.fromisoformat(str(end_date)[:10])
-    report = await salary_report(period_start.isoformat(), period_end.isoformat())
-    return r2(sum(
-        (
-            D(salary_amount_for_period(employee, period_start, period_end))
-            for employee in report["employees"]
-        ),
-        Decimal("0"),
-    ))
+    return (await salary_cost_summary_for_period(start_date, end_date))["value"]
 
 
 def salary_amount_for_period(employee, period_start, period_end):
@@ -14331,20 +14468,20 @@ async def dashboard(
     )
     if period == "custom":
         financial_tasks = [
-            asyncio.create_task(dashboard_financial_period(*bounds))
+            asyncio.create_task(dashboard_financial_period(*bounds, user=user))
             for bounds in financial_ranges
         ]
         financial_batch_task = None
     else:
         financial_tasks = None
         financial_batch_task = asyncio.create_task(
-            dashboard_financial_periods(financial_ranges),
+            dashboard_financial_periods(financial_ranges, user=user),
         )
     fleet_filters = vehicle_operational_filters()
     active_order_vehicle_filter = fleet_filters["orders"]
     active_delivery_vehicle_filter = fleet_filters["deliveries"]
     maintenance_filter = fleet_filters["maintenance"]
-    stock_task = asyncio.create_task(listall("stock"))
+    stock_task = asyncio.create_task(listall("stock", limit=None))
     (
         recent_invoices, prod, attendance_in_period, deliveries, period_orders,
         vehicles, maintenance_vehicle_ids, assigned_order_vehicle_ids,
@@ -14743,7 +14880,7 @@ async def _buying_grv_line(buying):
             matches = await listall("stock", {
                 "product": {"$regex": f"^{re.escape(product)}$", "$options": "i"},
                 "size": {"$regex": f"^{re.escape(stock_size)}$", "$options": "i"},
-            })
+            }, limit=None)
             if len(matches) == 1:
                 stock = matches[0]
             elif len(matches) > 1:
@@ -16369,7 +16506,7 @@ async def _grv_stock_edit_movements(grv, old_items, new_items, user, edit_id, on
         else:
             quantity = abs(delta)
             await stock_current(stock)
-            movements = await listall("stock_movements", {"stock_id": stock_id})
+            movements = await listall("stock_movements", {"stock_id": stock_id}, limit=None)
             available_batches = allocate_fifo_batches(
                 stock_id,
                 stock.get("opening", 0),
@@ -16454,7 +16591,7 @@ async def _update_grv_stock_costs(grv, items, movement_ids, user, edit_id, on_ap
             {"grv_id": grv["id"]},
             {"id": {"$in": movement_ids}},
         ],
-    })
+    }, limit=None)
     for movement in movements:
         stock_id = movement.get("stock_id")
         if (
@@ -18481,6 +18618,216 @@ def financial_record_date(record, field="date"):
     except (TypeError, ValueError, OverflowError):
         return None
 
+
+def financial_payment_active_as_of(payment, as_of):
+    transaction_date = (
+        financial_record_date(payment, "created_at")
+        if payment.get("advance_allocation")
+        else financial_record_date(payment) or financial_record_date(payment, "created_at")
+    )
+    if transaction_date is None:
+        return None, False
+    if transaction_date > as_of:
+        return False, True
+
+    if payment.get("archived"):
+        archived_at = financial_record_date(payment, "archived_at")
+        if archived_at is None:
+            return None, False
+        if archived_at <= as_of:
+            return False, True
+
+    events = []
+    for event_type, history_key in (
+        ("reversed", "reversal_history"),
+        ("active", "reinstatement_history"),
+    ):
+        for event in payment.get(history_key) or []:
+            event_date = financial_record_date(event, "at")
+            if event_date is None:
+                return None, False
+            events.append((event_date, str(event.get("at") or ""), event_type))
+
+    if payment.get("reversed_at") and not payment.get("reversal_history"):
+        reversed_at = financial_record_date(payment, "reversed_at")
+        if reversed_at is None:
+            return None, False
+        events.append((reversed_at, str(payment.get("reversed_at")), "reversed"))
+    elif payment.get("reversed") and not events:
+        return None, False
+
+    active = True
+    for event_date, _, event_type in sorted(events):
+        if event_date <= as_of:
+            active = event_type == "active"
+    return active, True
+
+
+def financial_invoice_active_as_of(invoice, as_of):
+    created_date = financial_record_date(invoice, "created_at")
+    if created_date and created_date > as_of:
+        return False, True
+    audit = invoice.get("audit") or []
+    issued_events = [
+        financial_record_date(event, "at")
+        for event in audit
+        if event.get("action") == "issued"
+    ]
+    issued_events = [event_date for event_date in issued_events if event_date]
+    if invoice.get("status") == "draft" and not issued_events:
+        return False, True
+    invoice_date = financial_record_date(invoice)
+    if invoice_date is None:
+        return False, False
+    if invoice_date > as_of:
+        return False, True
+
+    issued_at = financial_record_date(invoice, "issued_at")
+    if issued_at is None and issued_events:
+        issued_at = min(issued_events)
+    if issued_at and issued_at > as_of:
+        return False, True
+
+    void_events = [
+        financial_record_date(event, "at")
+        for event in audit
+        if event.get("action") == "voided"
+    ]
+    void_events = [event_date for event_date in void_events if event_date]
+    voided_after_cutoff = False
+    if invoice.get("status") == "void":
+        voided_at = max(void_events) if void_events else None
+        if voided_at is None:
+            return False, False
+        if voided_at <= as_of:
+            return False, True
+        voided_after_cutoff = True
+    elif void_events and max(void_events) <= as_of:
+        return False, True
+
+    if invoice.get("archived"):
+        archived_at = financial_record_date(invoice, "archived_at")
+        if archived_at is None:
+            return False, False
+        if archived_at <= as_of:
+            return False, True
+
+    if invoice.get("status") == "draft" or not invoice.get("number"):
+        if any(event_date <= as_of for event_date in issued_events):
+            return False, False
+        return False, True
+    if invoice.get("status") == "void" and not voided_after_cutoff:
+        return False, True
+    if invoice.get("status") == "draft":
+        return False, True
+
+    edited_after_cutoff = any(
+        event.get("action") in ("edited", "invoice_edited")
+        and (event_date := financial_record_date(event, "at")) is not None
+        and event_date > as_of
+        for event in audit
+    )
+    return True, not edited_after_cutoff
+
+
+def historical_outstanding_as_of(invoices, payments, customers, as_of):
+    invoices = unique_financial_records(invoices)
+    payments = unique_financial_records(payments)
+    payments_by_invoice = {}
+    payment_history_incomplete = set()
+    current_payments_by_invoice = {}
+    today = local_today()
+
+    for payment in payments:
+        invoice_id = payment.get("invoice_id")
+        if not invoice_id or payment.get("other_balance_payment"):
+            continue
+        active_at_cutoff, reliable = financial_payment_active_as_of(payment, as_of)
+        if not reliable:
+            payment_history_incomplete.add(invoice_id)
+        elif active_at_cutoff:
+            payments_by_invoice[invoice_id] = (
+                D(payments_by_invoice.get(invoice_id, 0)) + D(payment.get("amount", 0))
+            )
+        active_now, current_reliable = financial_payment_active_as_of(payment, today)
+        if current_reliable and active_now:
+            current_payments_by_invoice[invoice_id] = (
+                D(current_payments_by_invoice.get(invoice_id, 0)) + D(payment.get("amount", 0))
+            )
+
+    rows = []
+    known_total = Decimal("0")
+    incomplete_count = len(payment_history_incomplete)
+    for invoice in invoices:
+        if not invoice.get("id"):
+            continue
+        eligible, reliable = financial_invoice_active_as_of(invoice, as_of)
+        if not reliable:
+            incomplete_count += 1
+        if not eligible:
+            continue
+        invoice_id = invoice["id"]
+        if invoice_id in payment_history_incomplete:
+            continue
+
+        paid = D(payments_by_invoice.get(invoice_id, 0))
+        if "amount_paid" in invoice:
+            if abs(D(invoice.get("amount_paid", 0)) - D(current_payments_by_invoice.get(invoice_id, 0))) > Decimal("0.01"):
+                incomplete_count += 1
+                continue
+        outstanding = max(D(invoice.get("total", 0)) - paid, Decimal("0"))
+        if outstanding <= 0:
+            continue
+        amount = r2(outstanding)
+        known_total += D(amount)
+        rows.append({
+            "id": invoice_id,
+            "date": invoice.get("date") or "",
+            "number": invoice.get("number"),
+            "customer_name": invoice.get("customer_name", ""),
+            "due_date": invoice.get("due_date"),
+            "amount": amount,
+        })
+
+    customer_balances_unverified = 0
+    if as_of > today:
+        customer_balances_unverified += 1
+    elif as_of == today:
+        for customer in unique_financial_records(customers or []):
+            amount = r2(customer.get("other_balance", 0))
+            if amount <= 0:
+                continue
+            known_total += D(amount)
+            rows.append({
+                "id": customer.get("id"),
+                "date": "",
+                "number": "Other balance",
+                "customer_name": customer.get("name", ""),
+                "due_date": None,
+                "amount": amount,
+                "balance_type": "express" if customer.get("other_balance_express") else "standard",
+            })
+    else:
+        for customer in unique_financial_records(customers or []):
+            updated_date = financial_record_date(customer, "updated_at")
+            has_balance_history = bool(customer.get("other_balance_payments"))
+            if (
+                "other_balance" in customer
+                or has_balance_history
+                or (updated_date is not None and updated_date > as_of)
+            ):
+                customer_balances_unverified += 1
+
+    incomplete_count += customer_balances_unverified
+    return {
+        "value": r2(known_total) if incomplete_count == 0 else None,
+        "known_value": r2(known_total),
+        "rows": rows,
+        "status": "incomplete" if incomplete_count else "available",
+        "unverified_count": incomplete_count,
+    }
+
+
 def financial_report_company(user, requested_company_id=None):
     company_id = requested_company_id or user.get("_active_company_id") or DEFAULT_COMPANY_ID
     if company_id not in allowed_company_ids(user):
@@ -18492,19 +18839,29 @@ async def financial_period_records(collection, start, end, date_field="date", co
     upper_date = (end + timedelta(days=2)).isoformat()
     lower_dt = datetime.combine(start, datetime.min.time(), TZ).astimezone(timezone.utc) - timedelta(days=1)
     upper_dt = datetime.combine(end + timedelta(days=1), datetime.min.time(), TZ).astimezone(timezone.utc)
-    query = {"$and": [
-        {"$or": [
-            {date_field: {"$gte": lower_date, "$lt": upper_date}},
-            {date_field: {"$gte": lower_dt, "$lt": upper_dt}},
-        ]},
-        conditions or {},
-    ]}
-    records = await db[collection].find(query, {"_id": 0}).to_list(None)
-    return [
-        record for record in records
-        if (record_date := financial_record_date(record, date_field)) is not None
-        and start <= record_date <= end
+    date_ranges = [
+        {date_field: {"$gte": lower_date, "$lt": upper_date}},
+        {date_field: {"$gte": lower_dt, "$lt": upper_dt}},
     ]
+    if collection == "payments" and date_field == "date":
+        date_ranges.extend((
+            {"created_at": {"$gte": lower_date, "$lt": upper_date}},
+            {"created_at": {"$gte": lower_dt, "$lt": upper_dt}},
+            {date_field: None},
+        ))
+    query = {"$and": [{"$or": date_ranges}, conditions or {}]}
+    records = await db[collection].find(query, {"_id": 0}).to_list(None)
+    filtered = []
+    for record in records:
+        record_date = financial_record_date(record, date_field)
+        if record_date is None and collection == "payments" and date_field == "date":
+            record_date = financial_record_date(record, "created_at")
+        if record_date is None and collection == "payments" and date_field == "date":
+            filtered.append(record)
+            continue
+        if record_date is not None and start <= record_date <= end:
+            filtered.append(record)
+    return filtered
 
 def _financial_transaction(record, category, amount, description=None, supplier=None, reference=None):
     return {
@@ -18602,6 +18959,71 @@ def financial_stock_zone_value(stock_rows, prices, zone=2):
     }
 
 
+async def load_financial_stock_values(user):
+    unavailable_stock = {"value": None, "unpriced_count": 0, "status": "restricted"}
+    unavailable_chemicals = {"value": None, "unvalued_count": 0, "status": "restricted"}
+    if not can_view_stock_costs(user or {}):
+        return unavailable_stock, unavailable_chemicals
+    stock_rows, prices, chemical_rows = await asyncio.gather(
+        listall("stock", limit=None),
+        listall("prices", limit=None),
+        listall("chemical_inventory", limit=None),
+    )
+    stock_ids = [row["id"] for row in stock_rows if row.get("id")]
+    movement_totals = await stock_movement_totals_by_stock_id(stock_ids)
+    current_stock_rows = [
+        {
+            **row,
+            "current": r2(
+                D(row.get("opening", 0))
+                + movement_totals.get(row.get("id"), Decimal("0"))
+            ),
+        }
+        for row in stock_rows
+    ]
+    return (
+        financial_stock_zone_value(current_stock_rows, prices, zone=2),
+        financial_chemical_inventory_value(chemical_rows),
+    )
+
+
+async def load_historical_outstanding_sources():
+    invoices, payments, customers = await asyncio.gather(
+        db.invoices.find({}, {"_id": 0}).to_list(None),
+        db.payments.find({}, {"_id": 0}).to_list(None),
+        db.customers.find(
+            {},
+            {
+                "_id": 0, "id": 1, "name": 1, "other_balance": 1,
+                "other_balance_express": 1, "other_balance_payments": 1,
+                "updated_at": 1,
+            },
+        ).to_list(None),
+    )
+    return invoices, payments, customers
+
+
+async def financial_context_as_of(as_of, user):
+    return (await financial_contexts_as_of([as_of], user))[as_of]
+
+
+async def financial_contexts_as_of(cutoffs, user):
+    unique_cutoffs = sorted(set(cutoffs))
+    (invoices, payments, customers), (stock_value, _) = await asyncio.gather(
+        load_historical_outstanding_sources(),
+        load_financial_stock_values(user),
+    )
+    return {
+        cutoff: {
+            "outstanding": historical_outstanding_as_of(
+                invoices, payments, customers, cutoff,
+            ),
+            "stock_value": stock_value,
+        }
+        for cutoff in unique_cutoffs
+    }
+
+
 def financial_chemical_inventory_value(inventory_rows):
     unvalued_count = 0
     for item in inventory_rows:
@@ -18616,6 +19038,18 @@ def financial_chemical_inventory_value(inventory_rows):
         "unvalued_count": unvalued_count,
         "status": "not_configured" if unvalued_count else "available",
     }
+
+
+def owner_actual_profit(sales, outstanding, zone2_stock, total_expenses):
+    if sales is None or outstanding is None or zone2_stock is None or total_expenses is None:
+        return None
+    return r2(D(sales) + D(outstanding) + D(zone2_stock) - D(total_expenses))
+
+
+def owner_profit_margin(actual_profit, sales):
+    if actual_profit is None or sales is None or D(sales) == 0:
+        return None
+    return r2(D(actual_profit) / D(sales) * Decimal("100"))
 
 
 def build_financial_report(start, end, mode, *, invoices, payments, linked_payments,
@@ -18638,22 +19072,35 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
     grvs = unique_financial_records(grvs)
     invoice_movements = unique_financial_records(invoice_movements)
     payment_invoices = unique_financial_records(payment_invoices or [])
-
+    outstanding_payment_source = unique_financial_records(
+        all_outstanding_payments if all_outstanding_payments is not None else linked_payments
+    )
+    payment_source = unique_financial_records(
+        all_outstanding_payments if all_outstanding_payments is not None else payments
+    )
     payments_by_invoice = {}
+    payment_history_incomplete = set()
     for payment in linked_payments:
-        if payment.get("reversed") or payment.get("archived"):
+        active_at_end, reliable = financial_payment_active_as_of(payment, end)
+        if not reliable:
+            if payment.get("invoice_id"):
+                payment_history_incomplete.add(payment.get("invoice_id"))
+            continue
+        if not active_at_end:
             continue
         payment_id = payment.get("invoice_id")
         payments_by_invoice[payment_id] = (
             D(payments_by_invoice.get(payment_id, 0)) + D(payment.get("amount", 0))
         )
 
-    issued_invoices = [
-        invoice for invoice in invoices
-        if not invoice.get("archived")
-        and invoice.get("status") not in ("draft", "void")
-        and invoice.get("number")
-    ]
+    issued_invoices = []
+    sales_history_unverifiable_count = 0
+    for invoice in invoices:
+        eligible, reliable = financial_invoice_active_as_of(invoice, end)
+        if not reliable:
+            sales_history_unverifiable_count += 1
+        if eligible:
+            issued_invoices.append(invoice)
     sales_invoices = [
         invoice for invoice in issued_invoices if not invoice.get("opening_balance")
     ]
@@ -18670,7 +19117,8 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
     payment_history_by_invoice = {}
     payment_balance_after_by_id = {}
     for payment in linked_payments:
-        if payment.get("reversed") or payment.get("archived"):
+        active_at_end, reliable = financial_payment_active_as_of(payment, end)
+        if not reliable or not active_at_end:
             continue
         invoice_id = payment.get("invoice_id")
         if invoice_id:
@@ -18697,14 +19145,17 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
     for invoice in sales_invoices:
         amount = r2(invoice.get("total", 0))
         revenue_values.append(amount)
-        paid = payments_by_invoice.get(invoice.get("id"))
-        if paid is None:
-            paid = D(invoice.get("amount_paid", 0))
-        outstanding = max(D(amount) - paid, Decimal("0"))
+        invoice_id = invoice.get("id")
+        paid = D(payments_by_invoice.get(invoice_id, 0))
+        invoice_balance_reliable = invoice_id not in payment_history_incomplete
+        outstanding = (
+            max(D(amount) - paid, Decimal("0"))
+            if invoice_balance_reliable else None
+        )
         status_invoice = {
             **invoice,
             "amount_paid": float(paid),
-            "outstanding": float(outstanding),
+            "outstanding": float(outstanding or 0),
         }
         payment_history = sorted(
             payment_history_by_invoice.get(invoice.get("id"), []),
@@ -18719,8 +19170,10 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
             description=invoice.get("customer_name") or invoice.get("description") or "",
             reference=invoice.get("number") or "",
         ) | {"number": invoice.get("number"), "customer_name": invoice.get("customer_name", ""),
-             "amount_paid": r2(paid), "outstanding": r2(outstanding),
-             "balance_remaining": r2(outstanding), "status": derive_status(status_invoice),
+             "amount_paid": r2(paid) if invoice_balance_reliable else None,
+             "outstanding": r2(outstanding) if outstanding is not None else None,
+             "balance_remaining": r2(outstanding) if outstanding is not None else None,
+             "status": derive_status(status_invoice) if invoice_balance_reliable else "Historical balance unavailable",
              "payment_records": [
                  {
                      "id": payment.get("id"),
@@ -18735,8 +19188,23 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
              ],
              "items": invoice.get("items") or []})
     payment_rows = []
-    for payment in payments:
-        if payment.get("reversed") or payment.get("archived") or payment.get("advance_allocation"):
+    payments_unverifiable_count = 0
+    for payment in payment_source:
+        payment_date = (
+            financial_record_date(payment)
+            or financial_record_date(payment, "created_at")
+        )
+        if payment_date is None:
+            if not payment.get("advance_allocation"):
+                payments_unverifiable_count += 1
+            continue
+        if not start <= payment_date <= end or payment.get("advance_allocation"):
+            continue
+        active_at_end, reliable = financial_payment_active_as_of(payment, end)
+        if not reliable:
+            payments_unverifiable_count += 1
+            continue
+        if not active_at_end:
             continue
         linked_invoice = referenced_invoices_by_id.get(payment.get("invoice_id"))
         payment_rows.append(
@@ -18973,66 +19441,16 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
             })
 
     revenue = dsum(revenue_values)
-    payment_total = dsum(row["amount"] for row in payment_rows)
-    outstanding_invoices = unique_financial_records(
-        all_outstanding_invoices if all_outstanding_invoices is not None else invoices
+    payment_known_total = dsum(row["amount"] for row in payment_rows)
+    payment_total = None if payments_unverifiable_count else payment_known_total
+    outstanding_result = historical_outstanding_as_of(
+        all_outstanding_invoices if all_outstanding_invoices is not None else invoices,
+        outstanding_payment_source,
+        all_outstanding_customer_balances or [],
+        end,
     )
-    outstanding_invoice_ids = {
-        invoice.get("id")
-        for invoice in outstanding_invoices
-        if invoice.get("id")
-    }
-    outstanding_payments_by_invoice = {}
-    for payment in unique_financial_records(
-        all_outstanding_payments if all_outstanding_payments is not None else linked_payments
-    ):
-        if payment.get("reversed") or payment.get("archived"):
-            continue
-        invoice_id = payment.get("invoice_id")
-        if invoice_id in outstanding_invoice_ids:
-            outstanding_payments_by_invoice[invoice_id] = (
-                D(outstanding_payments_by_invoice.get(invoice_id, 0))
-                + D(payment.get("amount", 0))
-            )
-    pending_values = []
-    for invoice in outstanding_invoices:
-        if (
-            invoice.get("archived")
-            or invoice.get("status") in ("draft", "void")
-            or not invoice.get("number")
-        ):
-            continue
-        amount = r2(invoice.get("total", 0))
-        paid = outstanding_payments_by_invoice.get(invoice.get("id"))
-        if paid is None:
-            paid = D(invoice.get("amount_paid", 0))
-        outstanding = max(D(amount) - paid, Decimal("0"))
-        if outstanding <= 0:
-            continue
-        pending_values.append(outstanding)
-        pending_rows.append({
-            "id": invoice.get("id"),
-            "date": invoice.get("date") or "",
-            "number": invoice.get("number"),
-            "customer_name": invoice.get("customer_name", ""),
-            "due_date": invoice.get("due_date"),
-            "amount": r2(outstanding),
-        })
-    for customer in unique_financial_records(all_outstanding_customer_balances or []):
-        outstanding = r2(customer.get("other_balance", 0))
-        if outstanding <= 0:
-            continue
-        pending_values.append(outstanding)
-        pending_rows.append({
-            "id": customer.get("id"),
-            "date": "",
-            "number": "Other balance",
-            "customer_name": customer.get("name", ""),
-            "due_date": None,
-            "amount": outstanding,
-            "balance_type": "express" if customer.get("other_balance_express") else "standard",
-        })
-    pending_total = dsum(pending_values)
+    pending_rows = outstanding_result["rows"]
+    pending_total = outstanding_result["value"]
     expense_total = dsum(row["amount"] for row in expense_rows)
     buying_total = dsum(row["amount"] for row in buying_rows)
     grv_total = dsum(row["amount"] for row in grv_rows)
@@ -19049,28 +19467,28 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
         and stock_value_zone2_status == "available"
         and stock_value_zone2_unpriced_count == 0
     )
-    final_profit = (
-        r2(
-            D(revenue) + D(pending_total) + D(stock_value_zone2)
-            - D(expense_total)
-        )
-        if stock_value_available
-        else None
+    total_expenses = r2(expense_total + buying_total + salary_total + grv_total)
+    reported_sales = None if sales_history_unverifiable_count else revenue
+    final_profit = owner_actual_profit(
+        reported_sales,
+        pending_total,
+        stock_value_zone2 if stock_value_available else None,
+        total_expenses,
     )
-    profit_margin = (
-        r2(D(final_profit) / D(revenue) * Decimal("100"))
-        if final_profit is not None and D(revenue) > 0
-        else None
-    )
+    profit_margin = owner_profit_margin(final_profit, reported_sales)
     if final_profit is None:
-        profit_status = (
-            "Unavailable until Zone 2 stock is fully valued with confirmed active prices "
-            "and the user has permission to view stock values."
-        )
+        unavailable_reasons = []
+        if sales_history_unverifiable_count:
+            unavailable_reasons.append("invoice history is incomplete")
+        if outstanding_result["status"] != "available":
+            unavailable_reasons.append("historical outstanding balance is unverifiable")
+        if not stock_value_available:
+            unavailable_reasons.append("Zone 2 stock value is restricted or incomplete")
+        profit_status = f"Owner-defined Actual Profit unavailable: {', '.join(unavailable_reasons)}."
     else:
         profit_status = (
-            "Sales + outstanding BLN + current Zone 2 stock value, less recorded expenses, "
-            "Buyings, calculated salaries, and accepted GRV costs."
+            "Owner-defined Actual Profit: (Total Sales + month-end Outstanding Balance "
+            "+ Zone 2 Stock Value at Selling Price) - Total Expenses."
         )
 
     daily = {}
@@ -19105,15 +19523,30 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
     return {
         "start": start.isoformat(), "end": end.isoformat(), "mode": mode,
         "summary": {
-            "invoice_count": len(invoice_rows), "total_invoices": revenue,
+            "invoice_count": len(invoice_rows), "total_invoices": reported_sales,
+            "sales_status": "incomplete" if sales_history_unverifiable_count else "available",
+            "sales_unverified_count": sales_history_unverifiable_count,
             "payment_count": len(payment_rows), "payments_received": payment_total,
+            "payments_received_known_subtotal": payment_known_total,
+            "payments_received_status": "incomplete" if payments_unverifiable_count else "available",
+            "payments_received_unverified_count": payments_unverifiable_count,
             "pending_payments": pending_total,
-            "sales_revenue": revenue,
+            "pending_payments_known_subtotal": outstanding_result["known_value"],
+            "historical_outstanding_status": outstanding_result["status"],
+            "historical_outstanding_unverified_count": outstanding_result["unverified_count"],
+            "sales_revenue": reported_sales,
             "cogs": cogs_total if mode == "full_production_cost" and cogs_complete else None,
             "known_cogs": cogs_total if mode == "full_production_cost" else None,
             "gross_profit": gross_profit if mode == "full_production_cost" else None,
             "buying_count": len(buying_rows), "buyings": buying_total,
             "expense_count": len(expense_rows), "expenses": expense_total,
+            "total_expenses": total_expenses,
+            "expense_breakdown": {
+                "business_and_fleet_expenses": expense_total,
+                "buyings": buying_total,
+                "salaries": salary_total,
+                "accepted_grv_costs": grv_total,
+            },
             "grv_count": len(grv_rows), "grv": grv_total,
             "grv_manual_review_count": len(grv_manual_review_rows),
             "salary_count": len(salary_rows), "salaries": salary_total,
@@ -19121,6 +19554,7 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
             "stock_value_zone2": (
                 r2(stock_value_zone2) if stock_value_zone2 is not None else None
             ),
+            "stock_value_zone2_label": "Stock Value at Selling Price",
             "stock_value_zone2_unpriced_count": stock_value_zone2_unpriced_count,
             "stock_value_zone2_status": stock_value_zone2_status,
             "chemical_stock_value": (
@@ -19129,16 +19563,26 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
             "chemical_stock_value_unvalued_count": chemical_stock_value_unvalued_count,
             "chemical_stock_value_status": chemical_stock_value_status,
             "profit_margin": profit_margin,
-            "final_profit": final_profit, "profit_status": profit_status,
+            "owner_profit_margin": profit_margin,
+            "owner_profit_margin_label": "Owner-Defined Profit Margin",
+            "actual_profit": final_profit,
+            "owner_actual_profit": final_profit,
+            "final_profit": final_profit,
+            "profit_status": profit_status,
+            "profit_formula": "(Total Sales + Outstanding Balance + Zone 2 Stock Value) - Total Expenses",
+            "overlap_note": "Sales and outstanding balances may overlap because outstanding balances are unpaid portions of invoices already included in sales.",
             "historical_cost_unavailable_count": len(unavailable_rows),
         },
         "accounting_notes": [
-            "Estimated profit = issued invoice Sales + current outstanding BLN + current Zone 2 stock value − recorded expenses − Buyings − calculated salaries − accepted GRV costs.",
+            "Owner-defined Actual Profit = (Total Sales + Outstanding Balance at the selected period end + Zone 2 Stock Value at Selling Price) − Total Expenses.",
             "Sales include both standard and Express Website invoices; opening balances are excluded from Sales and included in outstanding BLN when still due.",
-            "Zone 2 stock value uses current ledger quantities and active, confirmed prices for the selected company. It is not a historical period-end valuation.",
-            "Profit margin is estimated profit divided by issued invoice Sales; it is unavailable when Sales are zero or the Zone 2 valuation is incomplete.",
+            "Outstanding Balance is reconstructed at the selected period end. If invoice/payment history is incomplete, it is marked unavailable rather than replaced with today's balance.",
+            "Zone 2 stock value uses current ledger quantities and active, confirmed selling prices for the selected company. Price history is not available for a historical stock valuation.",
+            "Total Expenses includes recorded expenses, completed fleet costs, Buyings, calculated salaries, and confirmed GRV totals under existing report rules. Production costs are excluded.",
+            "Owner-Defined Profit Margin = Actual Profit / Total Sales × 100; it is unavailable when Sales are zero or a required value is incomplete.",
             "Chemical inventory value is reported separately in ZAR and is not included in estimated profit. No verified Chemical unit-cost basis is configured.",
-            "Payments are reported separately and are not added to invoice Sales; verified historical COGS is informational and is not deducted again.",
+            "Payments Received are reported separately from invoice Sales. Outstanding Balance may overlap with Sales because it represents unpaid invoice portions; this overlap is retained by owner instruction.",
+            "Verified historical COGS is informational and is not deducted again.",
             "Confirmed GRVs without a valid Total Including VAT are excluded from monetary totals and listed for manual review; no amount is derived from line Value.",
         ],
         "transactions": {
@@ -19176,58 +19620,10 @@ async def get_financial_report(
         "status": "restricted",
     }
 
-    async def load_inventory_values():
-        if not can_view_stock_costs(user):
-            return stock_value, chemical_value
-        stock_rows, prices, chemical_rows = await asyncio.gather(
-            listall("stock"),
-            listall("prices"),
-            listall("chemical_inventory"),
-        )
-        stock_ids = [row["id"] for row in stock_rows if row.get("id")]
-        movement_totals = await stock_movement_totals_by_stock_id(stock_ids)
-        current_stock_rows = [
-            {
-                **row,
-                "current": r2(
-                    D(row.get("opening", 0))
-                    + movement_totals.get(row.get("id"), Decimal("0"))
-                ),
-            }
-            for row in stock_rows
-        ]
-        return (
-            financial_stock_zone_value(current_stock_rows, prices, zone=2),
-            financial_chemical_inventory_value(chemical_rows),
-        )
-
-    async def load_company_outstanding():
-        invoices = await db.invoices.find(
-            {
-                "archived": {"$ne": True},
-                "status": {"$nin": ["draft", "void"]},
-                "number": {"$exists": True, "$nin": [None, ""]},
-            },
-            {"_id": 0},
-        ).to_list(None)
-        invoice_ids = [invoice["id"] for invoice in invoices if invoice.get("id")]
-        payments = await db.payments.find(
-            {
-                "invoice_id": {"$in": invoice_ids},
-                "archived": {"$ne": True},
-            },
-            {"_id": 0},
-        ).to_list(None) if invoice_ids else []
-        customers = await db.customers.find(
-            {"other_balance": {"$gt": 0}},
-            {"_id": 0, "id": 1, "name": 1, "other_balance": 1, "other_balance_express": 1},
-        ).to_list(None)
-        return invoices, payments, customers
-
     async def load_period(period_start, period_end, outstanding_snapshot):
         invoices, payments, expenses, vehicle_records, buyings, grvs, salary_data = await asyncio.gather(
-            financial_period_records("invoices", period_start, period_end, conditions={"archived": {"$ne": True}}),
-            financial_period_records("payments", period_start, period_end, conditions={"archived": {"$ne": True}}),
+            financial_period_records("invoices", period_start, period_end, conditions={}),
+            financial_period_records("payments", period_start, period_end, conditions={}),
             financial_period_records("expenses", period_start, period_end, conditions={"archived": {"$ne": True}}),
             financial_period_records("vehicle_records", period_start, period_end),
             financial_period_records("buyings", period_start, period_end, conditions={"archived": {"$ne": True}}),
@@ -19262,7 +19658,7 @@ async def get_financial_report(
         linked_invoice_ids = list(set(invoice_ids) | set(payment_invoice_ids))
         linked_payments, invoice_movements = await asyncio.gather(
             db.payments.find({
-                "invoice_id": {"$in": linked_invoice_ids}, "archived": {"$ne": True},
+                "invoice_id": {"$in": linked_invoice_ids},
             }, {"_id": 0}).to_list(None) if linked_invoice_ids else asyncio.sleep(0, result=[]),
             db.stock_movements.find({
                 "invoice_id": {"$in": invoice_ids}, "type": "invoice",
@@ -19288,8 +19684,8 @@ async def get_financial_report(
         )
 
     try:
-        stock_value, chemical_value = await load_inventory_values()
-        outstanding_snapshot = await load_company_outstanding()
+        stock_value, chemical_value = await load_financial_stock_values(user)
+        outstanding_snapshot = await load_historical_outstanding_sources()
         report = await load_period(start, end, outstanding_snapshot)
         previous_start, previous_end = financial_previous_period_range(period, start, end)
         previous = await load_period(previous_start, previous_end, outstanding_snapshot)
@@ -19438,9 +19834,9 @@ VEHICLE_COST_DONE = ("Done", "done")
 
 async def cost_ledger(since=None, until=None):
     expenses, vehicles, vehicle_records = await asyncio.gather(
-        listall("expenses", {"voided": {"$ne": True}, "archived": {"$ne": True}}),
-        listall("vehicles"),
-        listall("vehicle_records"),
+        listall("expenses", {"voided": {"$ne": True}, "archived": {"$ne": True}}, limit=None),
+        listall("vehicles", limit=None),
+        listall("vehicle_records", limit=None),
     )
     return cost_ledger_from_records(expenses, vehicles, vehicle_records, since, until)
 
@@ -19483,21 +19879,58 @@ def unique_financial_records(records):
         result.append(record)
     return result
 
-def dashboard_financial_totals(start, end, *, invoices, payments, expenses, vehicle_records, buyings, grvs=(), salaries=0):
+def financial_amount_value(value):
+    if value is None or value == "":
+        return None
+    try:
+        amount = D(value)
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    return amount if amount.is_finite() else None
+
+def dashboard_financial_totals(
+    start,
+    end,
+    *,
+    invoices,
+    payments,
+    expenses,
+    vehicle_records,
+    buyings,
+    grvs=(),
+    salaries=0,
+    salaries_status="available",
+    salary_unmatched_attendance_count=0,
+    salary_unmatched_piecework_count=0,
+    salary_missing_rate_count=0,
+    salary_resolved_attendance_count=0,
+    salary_resolved_piecework_count=0,
+    outstanding=0,
+    outstanding_status="incomplete",
+    outstanding_unverified_count=0,
+    zone2_stock=None,
+    zone2_stock_status="restricted",
+    zone2_stock_unpriced_count=0,
+):
     start_date = date.fromisoformat(str(start)[:10])
     end_date = date.fromisoformat(str(end)[:10])
     valid_invoices = unique_financial_records(invoices)
-    issued_total = dsum(
-        invoice.get("total", 0)
-        for invoice in valid_invoices
-        if not invoice.get("archived")
-        and invoice.get("invoice_type") != "express"
-        and invoice.get("status") not in ("draft", "void")
-        and invoice.get("number")
-        and not invoice.get("opening_balance")
-        and (invoice_date := financial_record_date(invoice)) is not None
-        and start_date <= invoice_date <= end_date
-    )
+    issued_total = Decimal("0")
+    sales_unverified_count = 0
+    for invoice in valid_invoices:
+        invoice_date = financial_record_date(invoice)
+        if invoice_date is None or not start_date <= invoice_date <= end_date:
+            continue
+        eligible, reliable = financial_invoice_active_as_of(invoice, end_date)
+        if not reliable:
+            sales_unverified_count += 1
+        if eligible and not invoice.get("opening_balance"):
+            invoice_total = financial_amount_value(invoice.get("total"))
+            if invoice_total is None:
+                sales_unverified_count += 1
+            else:
+                issued_total += invoice_total
+    issued_total = r2(issued_total)
     totals = profit_from_records(
         start,
         end,
@@ -19507,8 +19940,27 @@ def dashboard_financial_totals(start, end, *, invoices, payments, expenses, vehi
         buyings=buyings,
         grvs=grvs,
         salaries=salaries,
+        salaries_status=salaries_status,
+        salary_unmatched_attendance_count=salary_unmatched_attendance_count,
+        salary_unmatched_piecework_count=salary_unmatched_piecework_count,
+        salary_missing_rate_count=salary_missing_rate_count,
+        salary_resolved_attendance_count=salary_resolved_attendance_count,
+        salary_resolved_piecework_count=salary_resolved_piecework_count,
+        sales=None if sales_unverified_count else issued_total,
+        sales_unverified_count=sales_unverified_count,
+        outstanding=outstanding,
+        outstanding_status=outstanding_status,
+        outstanding_unverified_count=outstanding_unverified_count,
+        zone2_stock=zone2_stock,
+        zone2_stock_status=zone2_stock_status,
+        zone2_stock_unpriced_count=zone2_stock_unpriced_count,
     )
-    return {"total_invoiced": issued_total, **totals}
+    return {
+        "total_invoiced": None if sales_unverified_count else issued_total,
+        "sales_status": "incomplete" if sales_unverified_count else "available",
+        "sales_unverified_count": sales_unverified_count,
+        **totals,
+    }
 
 def invoice_outstanding_amount(invoice, paid):
     if (
@@ -19519,7 +19971,31 @@ def invoice_outstanding_amount(invoice, paid):
         return 0
     return r2(max(D(invoice.get("total", 0)) - D(paid), Decimal("0")))
 
-def profit_from_records(since, until=None, *, payments, expenses, vehicle_records, buyings, grvs=(), salaries=0):
+def profit_from_records(
+    since,
+    until=None,
+    *,
+    payments,
+    expenses,
+    vehicle_records,
+    buyings,
+    grvs=(),
+    salaries=0,
+    salaries_status="available",
+    salary_unmatched_attendance_count=0,
+    salary_unmatched_piecework_count=0,
+    salary_missing_rate_count=0,
+    salary_resolved_attendance_count=0,
+    salary_resolved_piecework_count=0,
+    sales=None,
+    sales_unverified_count=0,
+    outstanding=0,
+    outstanding_status="incomplete",
+    outstanding_unverified_count=0,
+    zone2_stock=None,
+    zone2_stock_status="restricted",
+    zone2_stock_unpriced_count=0,
+):
     start_date = date.fromisoformat(str(since)[:10])
     end_date = date.fromisoformat(str(until)[:10]) if until else None
 
@@ -19531,48 +20007,232 @@ def profit_from_records(since, until=None, *, payments, expenses, vehicle_record
             and (end_date is None or record_date <= end_date)
         )
 
-    revenue = dsum(
-        payment.get("amount", 0)
-        for payment in unique_financial_records(payments)
-        if not payment.get("reversed") and not payment.get("archived") and in_period(payment)
-    )
-    expense_total = dsum([
-        *(
-            expense.get("amount", 0)
-            for expense in unique_financial_records(expenses)
-            if not expense.get("voided") and not expense.get("archived") and in_period(expense)
-        ),
-        *(
-            record.get("amount", 0)
-            for record in unique_financial_records(vehicle_records)
-            if record.get("status") in VEHICLE_COST_DONE
-            and (record.get("amount") or 0) > 0
-            and in_period(record)
-        ),
-    ])
-    buying_total = dsum(
-        buying.get("amount", D(buying.get("quantity", 0)) * D(buying.get("unit_price", 0)))
-        for buying in unique_financial_records(buyings)
-        if not buying.get("voided") and not buying.get("archived") and in_period(buying)
-    )
+    revenue_values = []
+    revenue_unverified_count = 0
+    revenue_as_of = end_date or local_today()
+    for payment in unique_financial_records(payments):
+        if payment.get("advance_allocation"):
+            continue
+        payment_date = (
+            financial_record_date(payment)
+            or financial_record_date(payment, "created_at")
+        )
+        if payment_date is None:
+            revenue_unverified_count += 1
+            continue
+        if payment_date < start_date or (end_date is not None and payment_date > end_date):
+            continue
+        active_at_end, reliable = financial_payment_active_as_of(payment, revenue_as_of)
+        if not reliable:
+            revenue_unverified_count += 1
+        elif active_at_end:
+            amount = financial_amount_value(payment.get("amount"))
+            if amount is None:
+                revenue_unverified_count += 1
+            else:
+                revenue_values.append(amount)
+    revenue_known_total = dsum(revenue_values)
+    revenue = None if revenue_unverified_count else revenue_known_total
+    expense_values = []
+    expenses_unverified_count = 0
+    for expense in unique_financial_records(expenses):
+        if expense.get("voided") or expense.get("archived") or not in_period(expense):
+            continue
+        amount = financial_amount_value(expense.get("amount"))
+        if amount is None:
+            expenses_unverified_count += 1
+        else:
+            expense_values.append(amount)
+    for record in unique_financial_records(vehicle_records):
+        if record.get("status") not in VEHICLE_COST_DONE or not in_period(record):
+            continue
+        amount = financial_amount_value(record.get("amount"))
+        if amount is None:
+            expenses_unverified_count += 1
+        elif amount > 0:
+            expense_values.append(amount)
+    expense_total = dsum(expense_values)
     confirmed_grvs = [
         grv for grv in unique_financial_records(grvs)
         if grv.get("status") in GRV_CONFIRMED_STATUSES
         and in_period({**grv, "date": grv.get("received_date") or grv.get("date")})
     ]
+    confirmed_grv_ids = {
+        grv.get("id") for grv in confirmed_grvs if grv.get("id")
+    }
+    buying_ids_in_confirmed_grvs = {
+        grv.get("source_buying_id")
+        for grv in confirmed_grvs
+        if grv.get("source_buying_id")
+    }
+    buying_ids_in_confirmed_grvs.update(
+        buying.get("id")
+        for buying in unique_financial_records(buyings)
+        if buying.get("id") and buying.get("transferred_to_grv_id") in confirmed_grv_ids
+    )
+    buying_values = []
+    buyings_unverified_count = 0
+    buyings_transferred_to_grv_count = 0
+    for buying in unique_financial_records(buyings):
+        if buying.get("voided") or buying.get("archived") or not in_period(buying):
+            continue
+        if buying.get("id") in buying_ids_in_confirmed_grvs:
+            buyings_transferred_to_grv_count += 1
+            continue
+        if "amount" in buying:
+            amount = financial_amount_value(buying.get("amount"))
+        else:
+            quantity = financial_amount_value(buying.get("quantity"))
+            unit_price = financial_amount_value(buying.get("unit_price"))
+            amount = quantity * unit_price if quantity is not None and unit_price is not None else None
+        if amount is None:
+            buyings_unverified_count += 1
+        else:
+            buying_values.append(amount)
+    buying_total = dsum(buying_values)
     grv_values = [grv_accepted_value(grv) for grv in confirmed_grvs]
     grv_total = dsum(value for value in grv_values if value is not None)
     grv_manual_review_count = sum(value is None for value in grv_values)
+    total_expenses = r2(expense_total + buying_total + grv_total + r2(salaries))
+    expenses_status = "incomplete" if expenses_unverified_count else "available"
+    buyings_status = "incomplete" if buyings_unverified_count else "available"
+    grv_status = "incomplete" if grv_manual_review_count else "available"
+    total_expenses_status = (
+        "incomplete"
+        if any(status == "incomplete" for status in (
+            expenses_status, buyings_status, grv_status, salaries_status,
+        ))
+        else "available"
+    )
+    profit_unavailable_reasons = []
+    if sales is None:
+        detail = (
+            f"{sales_unverified_count} invoice record(s) could not be verified"
+            if sales_unverified_count
+            else "the sales total is unavailable"
+        )
+        profit_unavailable_reasons.append(f"Total Sales: {detail}")
+    if outstanding_status != "available":
+        detail = (
+            f"{outstanding_unverified_count} historical balance record(s) could not be reconstructed"
+            if outstanding_unverified_count
+            else f"source status is {outstanding_status}"
+        )
+        profit_unavailable_reasons.append(f"Historical Outstanding: {detail}")
+    if zone2_stock_status != "available":
+        detail = (
+            f"{zone2_stock_unpriced_count} Zone 2 stock item(s) have no active confirmed selling price"
+            if zone2_stock_unpriced_count
+            else f"source status is {zone2_stock_status}"
+        )
+        profit_unavailable_reasons.append(f"Zone 2 Stock Value: {detail}")
+    if total_expenses_status != "available":
+        expense_issues = []
+        if expenses_unverified_count:
+            expense_issues.append(f"{expenses_unverified_count} expense/fleet record(s) have invalid amounts")
+        if buyings_unverified_count:
+            expense_issues.append(f"{buyings_unverified_count} Buying record(s) have incomplete amounts")
+        if grv_manual_review_count:
+            expense_issues.append(f"{grv_manual_review_count} confirmed GRV record(s) require manual review")
+        if salary_missing_rate_count:
+            expense_issues.append(f"{salary_missing_rate_count} employee(s) have no applicable salary rate")
+        if salary_unmatched_attendance_count:
+            expense_issues.append(
+                f"{salary_unmatched_attendance_count} attendance record(s) do not match an employee"
+            )
+        if salary_unmatched_piecework_count:
+            expense_issues.append(
+                f"{salary_unmatched_piecework_count} piecework record(s) do not match an employee"
+            )
+        profit_unavailable_reasons.append(
+            "Total Expenses: " + (
+                "; ".join(expense_issues) if expense_issues
+                else f"source status is {total_expenses_status}"
+            )
+        )
+    if (
+        sales is not None
+        and outstanding is not None
+        and outstanding_status == "available"
+        and zone2_stock is not None
+        and zone2_stock_status == "available"
+        and total_expenses_status == "available"
+    ):
+        actual_profit = owner_actual_profit(
+            sales,
+            outstanding,
+            zone2_stock,
+            total_expenses,
+        )
+        profit_margin = owner_profit_margin(actual_profit, sales)
+    else:
+        actual_profit = None
+        profit_margin = None
     return {
         "revenue": revenue,
+        "revenue_known_subtotal": revenue_known_total,
+        "revenue_status": "incomplete" if revenue_unverified_count else "available",
+        "revenue_unverified_count": revenue_unverified_count,
         "expenses": expense_total,
+        "expenses_status": expenses_status,
+        "expenses_unverified_count": expenses_unverified_count,
         "buyings": buying_total,
+        "buyings_status": buyings_status,
+        "buyings_unverified_count": buyings_unverified_count,
+        "buyings_transferred_to_grv_count": buyings_transferred_to_grv_count,
         "grv_expenses": grv_total,
+        "grv_status": grv_status,
         "grv_manual_review_count": grv_manual_review_count,
         "salaries": r2(salaries),
-        "profit": r2(D(revenue) - D(expense_total) - D(buying_total) - D(grv_total) - D(salaries)),
-        "label": "Estimated result — payments received minus recorded expenses, buyings, salaries and GRV costs",
-        "basis": "payment dates, expense dates, buying dates, salary period & GRV receipt dates",
+        "salaries_status": salaries_status,
+        "salary_unmatched_attendance_count": salary_unmatched_attendance_count,
+        "salary_unmatched_piecework_count": salary_unmatched_piecework_count,
+        "salary_missing_rate_count": salary_missing_rate_count,
+        "salary_resolved_attendance_reference_count": salary_resolved_attendance_count,
+        "salary_resolved_piecework_reference_count": salary_resolved_piecework_count,
+        "total_expenses": total_expenses,
+        "total_expenses_status": total_expenses_status,
+        "total_expenses_unverified_count": (
+            expenses_unverified_count + buyings_unverified_count
+            + grv_manual_review_count + salary_missing_rate_count
+            + salary_unmatched_attendance_count + salary_unmatched_piecework_count
+        ),
+        "sales": r2(sales) if sales is not None else None,
+        "sales_status": "available" if sales is not None else "incomplete",
+        "sales_unverified_count": sales_unverified_count,
+        "outstanding": r2(outstanding) if outstanding is not None else None,
+        "outstanding_status": outstanding_status,
+        "outstanding_unverified_count": outstanding_unverified_count,
+        "zone2_stock": r2(zone2_stock) if zone2_stock is not None else None,
+        "zone2_stock_status": zone2_stock_status,
+        "zone2_stock_unpriced_count": zone2_stock_unpriced_count,
+        "profit": actual_profit,
+        "actual_profit": actual_profit,
+        "owner_actual_profit": actual_profit,
+        "profit_status": (
+            "available" if actual_profit is not None
+            else "incomplete" if any(
+                status == "incomplete"
+                for status in (outstanding_status, zone2_stock_status, total_expenses_status)
+            ) or sales is None
+            else "unavailable"
+        ),
+        "profit_unavailable_reasons": profit_unavailable_reasons,
+        "profit_margin": profit_margin,
+        "profit_margin_status": (
+            "unavailable_zero_sales"
+            if sales is not None and D(sales) == 0
+            else "available" if profit_margin is not None
+            else "unavailable"
+        ),
+        "owner_profit_margin": profit_margin,
+        "label": (
+            "Owner-defined Actual Profit — (Total Sales + month-end Outstanding Balance "
+            "+ Zone 2 Stock Value at Selling Price) - Total Expenses"
+            if actual_profit is not None
+            else "Owner-defined Actual Profit unavailable because one or more required values are incomplete"
+        ),
+        "basis": "invoice dates, month-end outstanding balance, current Zone 2 stock at selling price, expense dates, buying dates, salary period & GRV receipt dates",
     }
 
 async def dashboard_vehicle_licence_alerts(today):
@@ -19699,10 +20359,7 @@ async def dashboard_all_time_invoice_totals(today):
             "_id": None,
             "total_invoiced": {
                 "$sum": {"$cond": [
-                    {"$and": [
-                        {"$eq": ["$opening_balance", False]},
-                        {"$ne": [{"$ifNull": ["$invoice_type", "standard"]}, "express"]},
-                    ]},
+                    {"$eq": ["$opening_balance", False]},
                     "$total",
                     0,
                 ]},
@@ -19774,7 +20431,7 @@ async def dashboard_invoice_outstanding_by_id(invoices):
         )
     return balances
 
-async def dashboard_financial_periods(periods):
+async def dashboard_financial_periods(periods, user=None):
     unique_periods = sorted({tuple(period) for period in periods})
     starts = [date.fromisoformat(bounds[0]) for bounds in unique_periods]
     ends = [date.fromisoformat(bounds[1]) for bounds in unique_periods]
@@ -19783,16 +20440,11 @@ async def dashboard_financial_periods(periods):
     invoices, payments, expenses, vehicle_records, buyings, grvs = await asyncio.gather(
         financial_period_records(
             "invoices", *bounds,
-            conditions={
-                "archived": {"$ne": True},
-                "invoice_type": {"$ne": "express"},
-                "status": {"$nin": ["draft", "void"]},
-                "number": {"$exists": True, "$nin": [None, ""]},
-            },
+            conditions={},
         ),
         financial_period_records(
             "payments", *bounds,
-            conditions={"reversed": {"$ne": True}, "archived": {"$ne": True}},
+            conditions={},
         ),
         financial_period_records(
             "expenses", *bounds,
@@ -19800,7 +20452,7 @@ async def dashboard_financial_periods(periods):
         ),
         financial_period_records(
             "vehicle_records", *bounds,
-            conditions={"status": {"$in": list(VEHICLE_COST_DONE)}, "amount": {"$gt": 0}},
+            conditions={"status": {"$in": list(VEHICLE_COST_DONE)}},
         ),
         financial_period_records(
             "buyings", *bounds,
@@ -19811,11 +20463,18 @@ async def dashboard_financial_periods(periods):
             conditions={"status": {"$in": list(GRV_CONFIRMED_STATUSES)}},
         ),
     )
-    salary_costs = await asyncio.gather(*(
-        salary_cost_for_period(period[0], period[1])
+    salary_summaries = await asyncio.gather(*(
+        salary_cost_summary_for_period(period[0], period[1])
         for period in unique_periods
     ))
-    salaries_by_period = dict(zip(unique_periods, salary_costs))
+    contexts = (
+        await financial_contexts_as_of(
+            [date.fromisoformat(period[1]) for period in unique_periods],
+            user,
+        )
+        if user is not None else {}
+    )
+    salaries_by_period = dict(zip(unique_periods, salary_summaries))
     records_by_type = {
         "invoices": invoices,
         "payments": payments,
@@ -19825,11 +20484,49 @@ async def dashboard_financial_periods(periods):
         "grvs": grvs,
     }
     return {
-        period: dashboard_financial_totals(
-            period[0],
-            period[1],
-            **records_by_type,
-            salaries=salaries_by_period[period],
+        period: (
+            dashboard_financial_totals(
+                period[0],
+                period[1],
+                **records_by_type,
+                salaries=salaries_by_period[period]["value"],
+                salaries_status=salaries_by_period[period]["status"],
+                salary_unmatched_attendance_count=salaries_by_period[period]["unmatched_attendance_count"],
+                salary_unmatched_piecework_count=salaries_by_period[period]["unmatched_piecework_count"],
+                salary_missing_rate_count=salaries_by_period[period]["missing_rate_count"],
+                salary_resolved_attendance_count=salaries_by_period[period].get(
+                    "resolved_attendance_reference_count", 0,
+                ),
+                salary_resolved_piecework_count=salaries_by_period[period].get(
+                    "resolved_piecework_reference_count", 0,
+                ),
+                outstanding=contexts[date.fromisoformat(period[1])]["outstanding"]["value"],
+                outstanding_status=contexts[date.fromisoformat(period[1])]["outstanding"]["status"],
+                outstanding_unverified_count=contexts[
+                    date.fromisoformat(period[1])
+                ]["outstanding"].get("unverified_count", 0),
+                zone2_stock=contexts[date.fromisoformat(period[1])]["stock_value"]["value"],
+                zone2_stock_status=contexts[date.fromisoformat(period[1])]["stock_value"]["status"],
+                zone2_stock_unpriced_count=contexts[
+                    date.fromisoformat(period[1])
+                ]["stock_value"].get("unpriced_count", 0),
+            )
+            if user is not None else dashboard_financial_totals(
+                period[0],
+                period[1],
+                **records_by_type,
+                salaries=salaries_by_period[period]["value"],
+                salaries_status=salaries_by_period[period]["status"],
+                salary_unmatched_attendance_count=salaries_by_period[period]["unmatched_attendance_count"],
+                salary_unmatched_piecework_count=salaries_by_period[period]["unmatched_piecework_count"],
+                salary_missing_rate_count=salaries_by_period[period]["missing_rate_count"],
+                salary_resolved_attendance_count=salaries_by_period[period].get(
+                    "resolved_attendance_reference_count", 0,
+                ),
+                salary_resolved_piecework_count=salaries_by_period[period].get(
+                    "resolved_piecework_reference_count", 0,
+                ),
+            )
         )
         for period in unique_periods
     }
@@ -19842,21 +20539,16 @@ async def dashboard_completed_orders_in_period(start, end):
     )
     return len({record["id"] for record in records if record.get("id")})
 
-async def dashboard_financial_period(start, end):
+async def dashboard_financial_period(start, end, user=None):
     bounds = date.fromisoformat(str(start)[:10]), date.fromisoformat(str(end)[:10])
     invoices, payments, expenses, vehicle_records, buyings, grvs, salaries = await asyncio.gather(
         financial_period_records(
             "invoices", *bounds,
-            conditions={
-                "archived": {"$ne": True},
-                "invoice_type": {"$ne": "express"},
-                "status": {"$nin": ["draft", "void"]},
-                "number": {"$exists": True, "$nin": [None, ""]},
-            },
+            conditions={},
         ),
         financial_period_records(
             "payments", *bounds,
-            conditions={"reversed": {"$ne": True}, "archived": {"$ne": True}},
+            conditions={},
         ),
         financial_period_records(
             "expenses", *bounds,
@@ -19864,7 +20556,7 @@ async def dashboard_financial_period(start, end):
         ),
         financial_period_records(
             "vehicle_records", *bounds,
-            conditions={"status": {"$in": list(VEHICLE_COST_DONE)}, "amount": {"$gt": 0}},
+            conditions={"status": {"$in": list(VEHICLE_COST_DONE)}},
         ),
         financial_period_records(
             "buyings", *bounds,
@@ -19874,7 +20566,11 @@ async def dashboard_financial_period(start, end):
             "grvs", *bounds, date_field="received_date",
             conditions={"status": {"$in": list(GRV_CONFIRMED_STATUSES)}},
         ),
-        salary_cost_for_period(start, end),
+        salary_cost_summary_for_period(start, end),
+    )
+    context = (
+        await financial_context_as_of(bounds[1], user)
+        if user is not None else None
     )
     return dashboard_financial_totals(
         start,
@@ -19885,16 +20581,36 @@ async def dashboard_financial_period(start, end):
         vehicle_records=vehicle_records,
         buyings=buyings,
         grvs=grvs,
-        salaries=salaries,
+        salaries=salaries["value"],
+        salaries_status=salaries["status"],
+        salary_unmatched_attendance_count=salaries["unmatched_attendance_count"],
+        salary_unmatched_piecework_count=salaries["unmatched_piecework_count"],
+        salary_missing_rate_count=salaries["missing_rate_count"],
+        salary_resolved_attendance_count=salaries.get(
+            "resolved_attendance_reference_count", 0,
+        ),
+        salary_resolved_piecework_count=salaries.get(
+            "resolved_piecework_reference_count", 0,
+        ),
+        outstanding=context["outstanding"]["value"] if context else None,
+        outstanding_status=context["outstanding"]["status"] if context else "incomplete",
+        outstanding_unverified_count=(
+            context["outstanding"].get("unverified_count", 0) if context else 0
+        ),
+        zone2_stock=context["stock_value"]["value"] if context else None,
+        zone2_stock_status=context["stock_value"]["status"] if context else "restricted",
+        zone2_stock_unpriced_count=(
+            context["stock_value"].get("unpriced_count", 0) if context else 0
+        ),
     )
 
 async def load_profit_records():
     return await asyncio.gather(
-        listall("payments", {"archived": {"$ne": True}}),
-        listall("expenses", {"voided": {"$ne": True}, "archived": {"$ne": True}}),
-        listall("vehicle_records"),
-        listall("buyings", {"voided": {"$ne": True}, "archived": {"$ne": True}}),
-        listall("grvs", {"status": {"$in": list(GRV_CONFIRMED_STATUSES)}}),
+        listall("payments", {"archived": {"$ne": True}}, limit=None),
+        listall("expenses", {"voided": {"$ne": True}, "archived": {"$ne": True}}, limit=None),
+        listall("vehicle_records", limit=None),
+        listall("buyings", {"voided": {"$ne": True}, "archived": {"$ne": True}}, limit=None),
+        listall("grvs", {"status": {"$in": list(GRV_CONFIRMED_STATUSES)}}, limit=None),
     )
 
 async def profit_for(since, until=None):
@@ -19937,8 +20653,8 @@ async def compare_dashboard_periods(kind: str, first: str, second: str, user=Dep
     else:
         raise HTTPException(400, "Comparison kind must be month or year")
     first_totals, second_totals = await asyncio.gather(
-        dashboard_financial_period(*values[0]),
-        dashboard_financial_period(*values[1]),
+        dashboard_financial_period(*values[0], user=user),
+        dashboard_financial_period(*values[1], user=user),
     )
     return {
         "kind": kind,
@@ -19956,35 +20672,16 @@ async def compare_dashboard_periods(kind: str, first: str, second: str, user=Dep
 async def profit_report(user=Depends(get_current_user)):
     week, month = period_starts()
     t = today_str()
-    (payments, expenses, vehicle_records, buyings, grvs), vehicles, salary_costs = await asyncio.gather(
-        load_profit_records(),
-        listall("vehicles"),
-        asyncio.gather(
-            salary_cost_for_period(t, t),
-            salary_cost_for_period(week, t),
-            salary_cost_for_period(month, t),
-        ),
+    today_result, week_result, month_result = await asyncio.gather(
+        dashboard_financial_period(t, t, user=user),
+        dashboard_financial_period(week, t, user=user),
+        dashboard_financial_period(month, t, user=user),
     )
-    today_salaries, week_salaries, month_salaries = salary_costs
     return {
-        "today": profit_from_records(
-            t, t, payments=payments, expenses=expenses,
-            vehicle_records=vehicle_records, buyings=buyings, grvs=grvs,
-            salaries=today_salaries,
-        ),
-        "week": profit_from_records(
-            week, payments=payments, expenses=expenses,
-            vehicle_records=vehicle_records, buyings=buyings, grvs=grvs,
-            salaries=week_salaries,
-        ),
-        "month": profit_from_records(
-            month, payments=payments, expenses=expenses,
-            vehicle_records=vehicle_records, buyings=buyings, grvs=grvs,
-            salaries=month_salaries,
-        ),
-        "total_expenses": dsum(
-            row["amount"] for row in cost_ledger_from_records(expenses, vehicles, vehicle_records)
-        ),
+        "today": today_result,
+        "week": week_result,
+        "month": month_result,
+        "total_expenses": month_result["total_expenses"],
         "week_start": week, "week_end": t, "month_start": month, "month_end": t,
         "timezone": "Africa/Johannesburg",
     }
@@ -20391,7 +21088,7 @@ async def business_snapshot(user):
     dash = await dashboard(user=user)
     week, month = period_starts()
     invs, costs, order_records, vrecs, driver_records, vehicles, spare_parts = await asyncio.gather(
-        listall("invoices", {"archived": {"$ne": True}}, sort=("date", -1)),
+        listall("invoices", {"archived": {"$ne": True}}, sort=("date", -1), limit=None),
         cost_ledger(month),
         listall("orders", {"archived": {"$ne": True}}),
         listall("vehicle_records"),
@@ -20852,7 +21549,7 @@ async def create_or_refresh_smart_production_arrangement(order_ids, user):
         if len(selected_orders) != len(normalized_ids):
             raise HTTPException(404, "One or more selected orders could not be found in this company.")
 
-        stock_items = await listall("stock", sort=("product", 1))
+        stock_items = await listall("stock", sort=("product", 1), limit=None)
         movements_by_stock = await stock_movements_for_stock_ids([item["id"] for item in stock_items])
         for stock_item in stock_items:
             apply_stock_movements(stock_item, movements_by_stock.get(stock_item["id"], []))

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { api, apiError } from "@/lib/api";
@@ -6,6 +6,11 @@ import { fmtMoney, fmtDate, today } from "@/lib/format";
 import { Btn, Card, Badge, Input, Modal, Select } from "@/components/common";
 import { useAuth } from "@/context/AuthContext";
 import { dedicatedCompanyDomain } from "@/lib/company";
+import {
+  compareDashboardAmounts,
+  formatDashboardAmount,
+  validateDashboardResponse,
+} from "@/lib/dashboardFinancial.mjs";
 import {
   Receipt, Wallet, AlertTriangle, Boxes, Plus, UserPlus, CreditCard,
   PackagePlus, Factory, CalendarCheck, TrendingUp, ArrowRight, Banknote, ClipboardList, LockKeyhole,
@@ -214,7 +219,9 @@ export default function Dashboard() {
   const [customStart, setCustomStart] = useState(`${currentMonth}-01`);
   const [customEnd, setCustomEnd] = useState(today());
   const [loadingError, setLoadingError] = useState("");
+  const [recalculateError, setRecalculateError] = useState("");
   const [reload, setReload] = useState(0);
+  const financialRequestId = useRef(0);
   const [compareOpen, setCompareOpen] = useState(false);
   const [compareKind, setCompareKind] = useState("month");
   const [firstMonth, setFirstMonth] = useState(previousMonth(currentMonth));
@@ -293,12 +300,24 @@ export default function Dashboard() {
     let active = true;
     setD(null);
     setLoadingError("");
+    setRecalculateError("");
+    const requestId = ++financialRequestId.current;
     const params = period === "custom"
       ? { period, start_date: customStart, end_date: customEnd }
       : { period };
-    api.get("/dashboard", params)
-      .then((data) => { if (active) setD(data); })
-      .catch((error) => { if (active) setLoadingError(apiError(error)); });
+    api.getUncached("/dashboard", params)
+      .then((data) => {
+        const validData = validateDashboardResponse(data);
+        if (active && requestId === financialRequestId.current) {
+          setD(validData);
+          setRecalculateError("");
+        }
+      })
+      .catch((error) => {
+        if (active && requestId === financialRequestId.current) {
+          setLoadingError(apiError(error));
+        }
+      });
     const refreshOnChange = () => setReload((value) => value + 1);
     window.addEventListener("erp:data-changed", refreshOnChange);
     return () => {
@@ -311,15 +330,21 @@ export default function Dashboard() {
     if (dashboardCalculating) return;
     setDashboardCalculating(true);
     setLoadingError("");
+    setRecalculateError("");
+    const requestId = ++financialRequestId.current;
     const params = period === "custom"
       ? { period, start_date: customStart, end_date: customEnd }
       : { period };
     try {
-      setD(await api.getUncached("/dashboard", params));
+      const data = validateDashboardResponse(await api.getUncached("/dashboard", params));
+      if (requestId === financialRequestId.current) setD(data);
     } catch (error) {
-      const message = apiError(error);
-      setLoadingError(message);
-      toast.error(message);
+      if (requestId === financialRequestId.current) {
+        const message = apiError(error);
+        setLoadingError(message);
+        setRecalculateError(message);
+        toast.error(message);
+      }
     } finally {
       setDashboardCalculating(false);
     }
@@ -343,11 +368,12 @@ export default function Dashboard() {
 
   const periodProfit = d.period_profit || {};
   const previousProfit = d.previous_period_profit || {};
-  const comparison = (value, previous) => {
-    const difference = (Number(value) || 0) - (Number(previous) || 0);
-    if (difference === 0) return "No change vs previous period";
-    return `${fmtMoney(Math.abs(difference))} ${difference > 0 ? "higher" : "lower"} vs previous period`;
-  };
+  const comparison = (value, previous, status, previousStatus) => compareDashboardAmounts(
+    value,
+    previous,
+    status,
+    previousStatus,
+  );
   const periodLabels = { today: "Today", week: "This Week", month: "This Month", year: "This Year", custom: "Custom Period" };
   const periodLabel = periodLabels[period];
   const periodRange = `${fmtDate(d.period_start)} – ${fmtDate(d.period_end)}`;
@@ -1004,16 +1030,35 @@ export default function Dashboard() {
             <p className="mt-1 text-xs text-slate-500">{periodRange} <span className="text-slate-400">· Previous: {previousRange}</span></p>
           </div>
         </div>
+        {recalculateError && <p className="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800" role="alert">
+          Recalculation failed. The last successful figures remain displayed. {recalculateError}
+        </p>}
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3" data-testid="dashboard-financial-kpis">
-          <KPI title="Total Invoiced" value={fmtMoney(periodProfit.total_invoiced)} comparison={comparison(periodProfit.total_invoiced, previousProfit.total_invoiced)} icon={Receipt} tint="bg-blue-50 text-blue-600" onClick={() => nav("/invoices")} sparkline="blue" />
-          <KPI title="Payments Received · Revenue" value={fmtMoney(periodProfit.revenue)} comparison={comparison(periodProfit.revenue, previousProfit.revenue)} icon={TrendingUp} tint="bg-emerald-50 text-emerald-600" onClick={() => nav("/invoices")} sparkline="up" />
-          <KPI title="Buyings" value={fmtMoney(periodProfit.buyings)} comparison={comparison(periodProfit.buyings, previousProfit.buyings)} icon={Boxes} tint="bg-violet-50 text-violet-600" />
-          <KPI title="GRV Purchases" value={fmtMoney(periodProfit.grv_expenses)} comparison={comparison(periodProfit.grv_expenses, previousProfit.grv_expenses)} icon={Boxes} tint="bg-indigo-50 text-indigo-600" onClick={() => nav("/grv")} sparkline="zigzag" />
-          <KPI title="Calculated Salaries" value={fmtMoney(periodProfit.salaries)} comparison={comparison(periodProfit.salaries, previousProfit.salaries)} icon={Banknote} tint="bg-amber-50 text-amber-600" onClick={() => nav("/attendance")} sparkline="down" />
-          <KPI title="Expenses" value={fmtMoney(periodProfit.expenses)} comparison={comparison(periodProfit.expenses, previousProfit.expenses)} icon={Banknote} tint="bg-orange-50 text-orange-600" onClick={() => nav("/expenses")} sparkline="down" />
-          <KPI title="Final Profit of the Company" value={fmtMoney(periodProfit.profit)} comparison={comparison(periodProfit.profit, previousProfit.profit)} icon={Wallet} tint={periodProfit.profit < 0 ? "bg-red-50 text-red-600" : "bg-emerald-50 text-emerald-700"} onClick={() => nav("/expenses")} sparkline="up" />
+          <KPI title="Total Invoiced" value={formatDashboardAmount(periodProfit.total_invoiced, periodProfit.sales_status)} comparison={comparison(periodProfit.total_invoiced, previousProfit.total_invoiced, periodProfit.sales_status, previousProfit.sales_status)} icon={Receipt} tint="bg-blue-50 text-blue-600" onClick={() => nav("/invoices")} sparkline="blue" />
+          <KPI title="Payments Received · Revenue" value={formatDashboardAmount(periodProfit.revenue, periodProfit.revenue_status)} comparison={comparison(periodProfit.revenue, previousProfit.revenue, periodProfit.revenue_status, previousProfit.revenue_status)} icon={TrendingUp} tint="bg-emerald-50 text-emerald-600" onClick={() => nav("/invoices")} sparkline="up" />
+          <KPI title="Buyings" value={formatDashboardAmount(periodProfit.buyings, periodProfit.buyings_status)} comparison={comparison(periodProfit.buyings, previousProfit.buyings, periodProfit.buyings_status, previousProfit.buyings_status)} icon={Boxes} tint="bg-violet-50 text-violet-600" />
+          <KPI title="GRV Purchases" value={formatDashboardAmount(periodProfit.grv_expenses, periodProfit.grv_status)} comparison={comparison(periodProfit.grv_expenses, previousProfit.grv_expenses, periodProfit.grv_status, previousProfit.grv_status)} icon={Boxes} tint="bg-indigo-50 text-indigo-600" onClick={() => nav("/grv")} sparkline="zigzag" />
+          <KPI title="Calculated Salaries" value={formatDashboardAmount(periodProfit.salaries, periodProfit.salaries_status)} comparison={comparison(periodProfit.salaries, previousProfit.salaries, periodProfit.salaries_status, previousProfit.salaries_status)} icon={Banknote} tint="bg-amber-50 text-amber-600" onClick={() => nav("/attendance")} sparkline="down" />
+          <KPI title="Expenses" value={formatDashboardAmount(periodProfit.expenses, periodProfit.expenses_status)} comparison={comparison(periodProfit.expenses, previousProfit.expenses, periodProfit.expenses_status, previousProfit.expenses_status)} icon={Banknote} tint="bg-orange-50 text-orange-600" onClick={() => nav("/expenses")} sparkline="down" />
+          <KPI title="Owner-Defined Actual Profit" value={formatDashboardAmount(periodProfit.profit, periodProfit.profit_status)} comparison={comparison(periodProfit.profit, previousProfit.profit, periodProfit.profit_status, previousProfit.profit_status)} icon={Wallet} tint={periodProfit.profit < 0 ? "bg-red-50 text-red-600" : "bg-emerald-50 text-emerald-700"} onClick={() => nav("/expenses")} sparkline="up" />
         </div>
-        <p className="mt-2 text-xs text-slate-400">Total Invoiced is invoices issued. Revenue is payments received. Company profit = revenue − expenses − Buyings − salaries − accepted GRV costs.</p>
+        {!!periodProfit.grv_manual_review_count && <p className="mt-2 text-xs text-amber-800" role="status">
+          {periodProfit.grv_manual_review_count} confirmed GRV(s) without a valid Total Including VAT are excluded from financial totals and need manual review.
+        </p>}
+        {periodProfit.salaries_status === "incomplete" && <p className="mt-2 text-xs text-amber-800" role="status">
+          Calculated Salaries cannot be verified because {[
+            periodProfit.salary_missing_rate_count > 0
+              && `${periodProfit.salary_missing_rate_count} employee(s) have no applicable salary rate`,
+            periodProfit.salary_unmatched_attendance_count > 0
+              && `${periodProfit.salary_unmatched_attendance_count} attendance record(s) do not match an employee`,
+            periodProfit.salary_unmatched_piecework_count > 0
+              && `${periodProfit.salary_unmatched_piecework_count} piecework record(s) do not match an employee`,
+          ].filter(Boolean).join("; ") || "some salary source records are incomplete"}.
+        </p>}
+        {!!periodProfit.profit_unavailable_reasons?.length && <p className="mt-2 text-xs text-amber-800" role="status">
+          Actual Profit cannot be verified because these inputs are incomplete or unavailable: {periodProfit.profit_unavailable_reasons.join(", ")}.
+        </p>}
+        <p className="mt-2 text-xs text-slate-400">Actual Profit = (Total Sales + period-end Outstanding Balance + current Zone 2 Stock Value at selling price) − Total Expenses. Total Expenses includes recorded expenses, fleet costs, Buyings, salaries and accepted GRV totals; production costs are excluded.</p>
       </section>
 
       <section data-testid="dashboard-business-balances">

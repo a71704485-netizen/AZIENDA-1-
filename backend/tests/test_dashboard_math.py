@@ -37,7 +37,11 @@ def test_stock_movements_are_loaded_in_one_batched_query(monkeypatch):
             return self.movements()
 
         async def movements(self):
-            yield {"stock_id": "stock-a", "type": "purchase", "quantity": 3, "created_at": "2026-10-28"}
+            for index in range(5001):
+                yield {
+                    "stock_id": "stock-a", "type": "purchase",
+                    "quantity": 1, "created_at": f"2026-10-28T00:{index % 60:02d}:00",
+                }
             yield {"stock_id": "stock-b", "type": "invoice", "quantity": 2, "created_at": "2026-10-29"}
 
     class Collection:
@@ -55,7 +59,7 @@ def test_stock_movements_are_loaded_in_one_batched_query(monkeypatch):
 
     assert len(movements.queries) == 1
     assert movements.queries[0][0] == {"stock_id": {"$in": ["stock-a", "stock-b"]}}
-    assert result["stock-a"][0]["quantity"] == 3
+    assert len(result["stock-a"]) == 5001
     assert result["stock-b"][0]["type"] == "invoice"
 
 
@@ -156,7 +160,8 @@ def test_dashboard_profit_uses_same_period_filters_and_excludes_reversed_payment
         "2026-10-31",
         payments=[
             {"date": "2026-10-05", "amount": 100},
-            {"date": "2026-10-10", "amount": 250, "reversed": True},
+            {"date": "2026-10-10", "amount": 250, "reversed": True,
+             "reversed_at": "2026-10-11"},
             {"date": "2026-11-01", "amount": 400},
         ],
         expenses=[
@@ -176,6 +181,7 @@ def test_dashboard_profit_uses_same_period_filters_and_excludes_reversed_payment
                 "id": "grv-accepted", "received_date": "2026-10-13",
                 "status": "partially_received",
                 "items": [{"accepted_quantity": 3, "unit_cost": 10, "total_value": 30, "size": "910x100"}],
+                "total_including_vat": 30,
             },
             {
                 "id": "grv-reversed", "received_date": "2026-10-14",
@@ -194,8 +200,8 @@ def test_dashboard_profit_uses_same_period_filters_and_excludes_reversed_payment
     assert result["buyings"] == 40
     assert result["grv_expenses"] == 30
     assert result["salaries"] == 10
-    assert result["profit"] == -30
-    assert result["label"].startswith("Estimated result")
+    assert result["profit"] is None
+    assert result["label"].startswith("Owner-defined Actual Profit unavailable")
 
 
 def test_dashboard_profit_filters_timestamp_records_by_local_company_date():
@@ -214,7 +220,7 @@ def test_dashboard_profit_filters_timestamp_records_by_local_company_date():
 
     assert result["revenue"] == 100
     assert result["expenses"] == 25
-    assert result["profit"] == 75
+    assert result["profit"] is None
 
 
 def test_salary_cost_for_period_prorates_monthly_fixed_pay(monkeypatch):
@@ -229,6 +235,42 @@ def test_salary_cost_for_period_prorates_monthly_fixed_pay(monkeypatch):
     assert asyncio.run(server.salary_cost_for_period("2026-01-16", "2026-01-31")) == 1720
 
 
+def test_salary_cost_summary_marks_missing_rates_and_unmatched_work_incomplete(monkeypatch):
+    async def salary_report(start_date, end_date):
+        assert (start_date, end_date) == ("2026-01-01", "2026-01-31")
+        return {
+            "employees": [
+                {
+                    "active": True,
+                    "salary_rate_missing": True,
+                    "gross_salary": 0,
+                    "pay_frequency": "weekly_fixed",
+                },
+                {
+                    "active": False,
+                    "salary_rate_missing": True,
+                    "gross_salary": 0,
+                    "pay_frequency": "weekly_fixed",
+                },
+            ],
+            "unmatched_attendance_records": [{"employee_id": "missing"}],
+            "unmatched_piecework_records": [{"employee_id": "missing"}],
+        }
+
+    monkeypatch.setattr(server, "salary_report", salary_report)
+    summary = asyncio.run(server.salary_cost_summary_for_period("2026-01-01", "2026-01-31"))
+
+    assert summary == {
+        "value": 0,
+        "status": "incomplete",
+        "missing_rate_count": 1,
+        "unmatched_attendance_count": 1,
+        "unmatched_piecework_count": 1,
+        "resolved_attendance_reference_count": 0,
+        "resolved_piecework_reference_count": 0,
+    }
+
+
 def test_dashboard_financial_totals_deduplicate_and_separate_invoices_from_cash():
     invoices = [
         {"id": "fully-paid", "number": "A-1", "date": "2026-10-01", "total": 40000},
@@ -236,7 +278,8 @@ def test_dashboard_financial_totals_deduplicate_and_separate_invoices_from_cash(
         {"id": "unpaid", "number": "A-3", "date": "2026-10-31", "total": 30000},
         {"id": "partial", "number": "A-2", "date": "2026-10-31", "total": 30000},
         {"id": "draft", "number": None, "date": "2026-10-15", "status": "draft", "total": 90000},
-        {"id": "void", "number": "A-4", "date": "2026-10-15", "status": "void", "total": 90000},
+        {"id": "void", "number": "A-4", "date": "2026-10-15", "status": "void", "total": 90000,
+         "audit": [{"action": "voided", "at": "2026-10-16"}]},
         {"id": "opening", "number": "OB-1", "date": "2026-10-15", "opening_balance": True, "total": 90000},
         {"id": "next-period", "number": "A-5", "date": "2026-11-01", "total": 90000},
     ]
@@ -245,7 +288,8 @@ def test_dashboard_financial_totals_deduplicate_and_separate_invoices_from_cash(
         {"id": "payment-2", "invoice_id": "partial", "date": "2026-10-10", "amount": 12000},
         {"id": "payment-3", "invoice_id": "partial", "date": "2026-10-31T21:59:00+00:00", "amount": 8000},
         {"id": "payment-3", "invoice_id": "partial", "date": "2026-10-31T21:59:00+00:00", "amount": 8000},
-        {"id": "reversed", "date": "2026-10-15", "amount": 99999, "reversed": True},
+        {"id": "reversed", "date": "2026-10-15", "amount": 99999, "reversed": True,
+         "reversed_at": "2026-10-16"},
         {"id": "outside", "date": "2026-11-01", "amount": 99999},
     ]
     expenses = [
@@ -271,8 +315,13 @@ def test_dashboard_financial_totals_deduplicate_and_separate_invoices_from_cash(
         grvs=[{
             "id": "grv-1", "received_date": "2026-10-31", "status": "completed",
             "items": [{"accepted_quantity": 2, "unit_cost": 100, "total_value": 200}],
+            "total_including_vat": 200,
         }],
         salaries=500,
+        outstanding=40000,
+        outstanding_status="available",
+        zone2_stock=20000,
+        zone2_stock_status="available",
     )
 
     assert totals["total_invoiced"] == 100000
@@ -281,7 +330,8 @@ def test_dashboard_financial_totals_deduplicate_and_separate_invoices_from_cash(
     assert totals["grv_expenses"] == 200
     assert totals["salaries"] == 500
     assert totals["expenses"] == 5000
-    assert totals["profit"] == 44300
+    assert totals["total_expenses"] == 15700
+    assert totals["profit"] == 144300
     invoice_balances = [
         invoice_outstanding_amount(invoices[0], 40000),
         invoice_outstanding_amount(invoices[1], 20000),
@@ -302,6 +352,10 @@ def test_dashboard_financial_totals_handle_empty_and_decimal_periods():
         vehicle_records=[],
         buyings=[],
         grvs=[],
+        outstanding=0,
+        outstanding_status="available",
+        zone2_stock=0,
+        zone2_stock_status="available",
     )
     assert {key: totals[key] for key in ("total_invoiced", "revenue", "buyings", "grv_expenses", "salaries", "expenses", "profit")} == {
         "total_invoiced": 0,
@@ -322,12 +376,62 @@ def test_dashboard_financial_totals_handle_empty_and_decimal_periods():
         vehicle_records=[],
         buyings=[{"id": "decimal-buying", "date": "2026-10-31", "amount": 0.105}],
         grvs=[],
+        outstanding=0,
+        outstanding_status="available",
+        zone2_stock=0,
+        zone2_stock_status="available",
     )
     assert totals["total_invoiced"] == 1.01
     assert totals["revenue"] == 0.34
     assert totals["expenses"] == 0.11
     assert totals["buyings"] == 0.11
-    assert totals["profit"] == 0.12
+    assert totals["profit"] == 0.79
+
+
+def test_dashboard_profit_exposes_exact_incomplete_source_counts():
+    totals = dashboard_financial_totals(
+        "2026-10-01",
+        "2026-10-31",
+        invoices=[{
+            "id": "invoice-unverified",
+            "number": "INV-UNVERIFIED",
+            "date": "2026-10-02",
+            "status": "issued",
+            "total": None,
+        }],
+        payments=[],
+        expenses=[{"id": "expense-unverified", "date": "2026-10-03"}],
+        vehicle_records=[],
+        buyings=[{"id": "buying-unverified", "date": "2026-10-04"}],
+        grvs=[{
+            "id": "grv-unverified",
+            "received_date": "2026-10-05",
+            "status": "completed",
+        }],
+        salaries=0,
+        salaries_status="incomplete",
+        salary_unmatched_attendance_count=2,
+        salary_unmatched_piecework_count=1,
+        salary_missing_rate_count=1,
+        outstanding=None,
+        outstanding_status="incomplete",
+        outstanding_unverified_count=3,
+        zone2_stock=None,
+        zone2_stock_status="incomplete",
+        zone2_stock_unpriced_count=4,
+    )
+
+    assert totals["profit_status"] == "incomplete"
+    assert totals["profit"] is None
+    assert totals["sales_unverified_count"] == 1
+    assert totals["outstanding_unverified_count"] == 3
+    assert totals["zone2_stock_unpriced_count"] == 4
+    assert totals["total_expenses_status"] == "incomplete"
+    assert any("1 invoice record" in reason for reason in totals["profit_unavailable_reasons"])
+    assert any("3 historical balance record" in reason for reason in totals["profit_unavailable_reasons"])
+    assert any("4 Zone 2 stock item" in reason for reason in totals["profit_unavailable_reasons"])
+    assert any("2 attendance record" in reason for reason in totals["profit_unavailable_reasons"])
+    assert any("1 employee" in reason for reason in totals["profit_unavailable_reasons"])
 
 
 def test_dashboard_financial_totals_counts_standard_invoices_and_all_payment_sections():
@@ -347,7 +451,7 @@ def test_dashboard_financial_totals_counts_standard_invoices_and_all_payment_sec
         buyings=[],
     )
 
-    assert totals["total_invoiced"] == 100
+    assert totals["total_invoiced"] == 500
     assert totals["revenue"] == 30
 
 
@@ -405,10 +509,8 @@ def test_dashboard_outstanding_lookup_is_scoped_to_active_company(monkeypatch, c
     assert overdue_condition["$lt"][0] == {
         "$ifNull": ["$due_date", "9999-12-31"],
     }
-    total_invoiced_condition = captured[0][3]["$group"]["total_invoiced"]["$sum"]["$cond"][0]["$and"]
-    assert total_invoiced_condition[1] == {
-        "$ne": [{"$ifNull": ["$invoice_type", "standard"]}, "express"],
-    }
+    total_invoiced_condition = captured[0][3]["$group"]["total_invoiced"]["$sum"]["$cond"][0]
+    assert total_invoiced_condition == {"$eq": ["$opening_balance", False]}
 
 
 def test_dashboard_all_time_outstanding_includes_both_customer_balance_sections(monkeypatch):
@@ -450,6 +552,7 @@ def test_dashboard_financial_periods_load_overlapping_periods_once(monkeypatch):
         "grvs": [{
             "id": "grv-1", "received_date": "2026-03-03", "status": "completed",
             "items": [{"accepted_quantity": 2, "unit_cost": 6, "total_value": 12}],
+            "total_including_vat": 12,
         }],
     }
 
@@ -459,9 +562,15 @@ def test_dashboard_financial_periods_load_overlapping_periods_once(monkeypatch):
 
     monkeypatch.setattr(server, "financial_period_records", period_records)
     async def salary_cost(_start, _end):
-        return 5
+        return {
+            "value": 5,
+            "status": "available",
+            "missing_rate_count": 0,
+            "unmatched_attendance_count": 0,
+            "unmatched_piecework_count": 0,
+        }
 
-    monkeypatch.setattr(server, "salary_cost_for_period", salary_cost)
+    monkeypatch.setattr(server, "salary_cost_summary_for_period", salary_cost)
     periods = [
         ("2026-03-02", "2026-03-04"),
         ("2026-03-01", "2026-03-04"),
@@ -479,5 +588,246 @@ def test_dashboard_financial_periods_load_overlapping_periods_once(monkeypatch):
     assert result[("2026-03-02", "2026-03-04")]["total_invoiced"] == 100
     assert result[("2026-03-02", "2026-03-04")]["grv_expenses"] == 12
     assert result[("2026-03-02", "2026-03-04")]["salaries"] == 5
-    assert result[("2026-03-02", "2026-03-04")]["profit"] == 23
+    assert result[("2026-03-02", "2026-03-04")]["profit"] is None
     assert result[("2026-02-23", "2026-02-25")]["total_invoiced"] == 0
+
+
+def test_dashboard_period_propagates_salary_outstanding_and_stock_completeness(monkeypatch):
+    async def period_records(*_args, **_kwargs):
+        return []
+
+    async def salary_summary(*_args, **_kwargs):
+        return {
+            "value": 25,
+            "status": "available",
+            "missing_rate_count": 0,
+            "unmatched_attendance_count": 0,
+            "unmatched_piecework_count": 0,
+            "resolved_attendance_reference_count": 2,
+            "resolved_piecework_reference_count": 1,
+        }
+
+    async def financial_context(*_args, **_kwargs):
+        return {
+            "outstanding": {
+                "value": None,
+                "status": "incomplete",
+                "unverified_count": 3,
+            },
+            "stock_value": {
+                "value": None,
+                "status": "incomplete",
+                "unpriced_count": 4,
+            },
+        }
+
+    monkeypatch.setattr(server, "financial_period_records", period_records)
+    monkeypatch.setattr(server, "salary_cost_summary_for_period", salary_summary)
+    monkeypatch.setattr(server, "financial_context_as_of", financial_context)
+
+    result = asyncio.run(server.dashboard_financial_period(
+        "2026-10-01",
+        "2026-10-31",
+        user={"id": "test-user"},
+    ))
+
+    assert result["salary_resolved_attendance_reference_count"] == 2
+    assert result["salary_resolved_piecework_reference_count"] == 1
+    assert result["outstanding_unverified_count"] == 3
+    assert result["zone2_stock_unpriced_count"] == 4
+    assert result["profit_status"] == "incomplete"
+    assert any("3 historical balance record" in reason for reason in result["profit_unavailable_reasons"])
+    assert any("4 Zone 2 stock item" in reason for reason in result["profit_unavailable_reasons"])
+
+
+def test_dashboard_financial_totals_distinguish_zero_from_incomplete_values():
+    zero_totals = dashboard_financial_totals(
+        "2026-10-01",
+        "2026-10-31",
+        invoices=[],
+        payments=[],
+        expenses=[],
+        vehicle_records=[],
+        buyings=[],
+        grvs=[],
+        outstanding=0,
+        outstanding_status="available",
+        zone2_stock=0,
+        zone2_stock_status="available",
+    )
+    assert zero_totals["total_invoiced"] == 0
+    assert zero_totals["sales_status"] == "available"
+    assert zero_totals["revenue"] == 0
+    assert zero_totals["revenue_status"] == "available"
+    assert zero_totals["profit"] == 0
+    assert zero_totals["profit_status"] == "available"
+
+    incomplete_totals = dashboard_financial_totals(
+        "2026-10-01",
+        "2026-10-31",
+        invoices=[{
+            "id": "missing-total",
+            "number": "A-10",
+            "date": "2026-10-10",
+            "total": None,
+        }],
+        payments=[{
+            "id": "missing-amount",
+            "date": "2026-10-11",
+            "amount": None,
+        }],
+        expenses=[{
+            "id": "missing-expense-amount",
+            "date": "2026-10-12",
+            "amount": None,
+        }],
+        vehicle_records=[],
+        buyings=[],
+        grvs=[],
+        outstanding=0,
+        outstanding_status="available",
+        zone2_stock=0,
+        zone2_stock_status="available",
+    )
+    assert incomplete_totals["total_invoiced"] is None
+    assert incomplete_totals["sales_status"] == "incomplete"
+    assert incomplete_totals["revenue"] is None
+    assert incomplete_totals["revenue_status"] == "incomplete"
+    assert incomplete_totals["expenses_status"] == "incomplete"
+    assert incomplete_totals["total_expenses_status"] == "incomplete"
+    assert incomplete_totals["profit"] is None
+    assert incomplete_totals["profit_status"] == "incomplete"
+
+
+def test_dashboard_financial_totals_mark_unverifiable_grv_buyings_and_salary_incomplete():
+    totals = dashboard_financial_totals(
+        "2026-10-01",
+        "2026-10-31",
+        invoices=[],
+        payments=[],
+        expenses=[],
+        vehicle_records=[],
+        buyings=[{
+            "id": "missing-buying-amount",
+            "date": "2026-10-10",
+            "amount": None,
+        }],
+        grvs=[{
+            "id": "missing-official-grv-total",
+            "received_date": "2026-10-11",
+            "status": "completed",
+            "items": [],
+        }],
+        salaries=10,
+        salaries_status="incomplete",
+        salary_unmatched_attendance_count=1,
+        salary_unmatched_piecework_count=2,
+        salary_missing_rate_count=1,
+        outstanding=0,
+        outstanding_status="available",
+        zone2_stock=0,
+        zone2_stock_status="available",
+    )
+
+    assert totals["buyings_status"] == "incomplete"
+    assert totals["grv_status"] == "incomplete"
+    assert totals["grv_manual_review_count"] == 1
+    assert totals["salaries_status"] == "incomplete"
+    assert totals["salary_unmatched_attendance_count"] == 1
+    assert totals["salary_unmatched_piecework_count"] == 2
+    assert totals["salary_missing_rate_count"] == 1
+    assert totals["total_expenses_status"] == "incomplete"
+    assert totals["profit"] is None
+
+
+def test_dashboard_financial_totals_do_not_double_count_buyings_transferred_to_confirmed_grvs():
+    totals = dashboard_financial_totals(
+        "2026-10-01",
+        "2026-10-31",
+        invoices=[],
+        payments=[],
+        expenses=[],
+        vehicle_records=[],
+        buyings=[
+            {
+                "id": "transferred-buying",
+                "date": "2026-10-10",
+                "amount": 100,
+                "transferred_to_grv_id": "confirmed-grv",
+            },
+            {
+                "id": "draft-grv-buying",
+                "date": "2026-10-11",
+                "amount": 30,
+                "transferred_to_grv_id": "draft-grv",
+            },
+        ],
+        grvs=[
+            {
+                "id": "confirmed-grv",
+                "source_buying_id": "transferred-buying",
+                "received_date": "2026-10-10",
+                "status": "completed",
+                "total_including_vat": 120,
+            },
+            {
+                "id": "draft-grv",
+                "source_buying_id": "draft-grv-buying",
+                "received_date": "2026-10-11",
+                "status": "draft",
+                "total_including_vat": 90,
+            },
+        ],
+        outstanding=0,
+        outstanding_status="available",
+        zone2_stock=0,
+        zone2_stock_status="available",
+    )
+
+    assert totals["buyings"] == 30
+    assert totals["buyings_transferred_to_grv_count"] == 1
+    assert totals["grv_expenses"] == 120
+    assert totals["total_expenses"] == 150
+    assert totals["profit"] == -150
+
+
+def test_dashboard_financial_period_queries_are_scoped_to_active_company(monkeypatch):
+    captured = []
+
+    class Cursor:
+        async def to_list(self, limit):
+            assert limit is None
+            return []
+
+    class Collection:
+        def find(self, query, _projection):
+            captured.append(query)
+            return Cursor()
+
+    class Database:
+        name = "test"
+
+        def __getitem__(self, _collection_name):
+            return Collection()
+
+    class Client:
+        def __getitem__(self, _database_name):
+            return Database()
+
+    database = Database()
+    monkeypatch.setattr(server, "db", server.ScopedDatabase(Client(), database))
+    company_id = "iqfoam-manufactoring"
+    token = server.active_company_id.set(company_id)
+    try:
+        for collection in ("invoices", "payments", "expenses", "vehicle_records", "buyings", "grvs"):
+            asyncio.run(server.financial_period_records(
+                collection,
+                date(2026, 10, 1),
+                date(2026, 10, 31),
+            ))
+    finally:
+        server.active_company_id.reset(token)
+
+    assert len(captured) == 6
+    for query in captured:
+        assert query["$and"][1] == {"company_id": company_id}
