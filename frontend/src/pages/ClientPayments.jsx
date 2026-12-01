@@ -53,6 +53,9 @@ export default function ClientPayments({ express = false }) {
   const [expressPayments, setExpressPayments] = useState([]);
   const [expressPaymentsLoading, setExpressPaymentsLoading] = useState(false);
   const [expressPaymentsError, setExpressPaymentsError] = useState("");
+  const [combinedExpressPayments, setCombinedExpressPayments] = useState([]);
+  const [combinedExpressPaymentsLoading, setCombinedExpressPaymentsLoading] = useState(false);
+  const [combinedExpressPaymentsError, setCombinedExpressPaymentsError] = useState("");
 
   const loadCustomers = () => Promise.all([
     api.get("/customers"),
@@ -118,6 +121,47 @@ export default function ClientPayments({ express = false }) {
       })
       .finally(() => {
         if (active) setExpressPaymentsLoading(false);
+      });
+    return () => { active = false; };
+  }, [
+    express,
+    expressPaymentsSummaryOpen,
+    expressPaymentsDate,
+    paymentsSummaryMode,
+    paymentsSummaryStartDate,
+    paymentsSummaryEndDate,
+  ]);
+
+  useEffect(() => {
+    if (!expressPaymentsSummaryOpen || express) return undefined;
+    if (paymentsSummaryMode === "range" && (
+      !paymentsSummaryStartDate
+      || !paymentsSummaryEndDate
+      || paymentsSummaryStartDate > paymentsSummaryEndDate
+    )) {
+      setCombinedExpressPayments([]);
+      setCombinedExpressPaymentsError("");
+      setCombinedExpressPaymentsLoading(false);
+      return undefined;
+    }
+
+    let active = true;
+    setCombinedExpressPaymentsLoading(true);
+    setCombinedExpressPaymentsError("");
+    const params = paymentsSummaryMode === "range"
+      ? { start_date: paymentsSummaryStartDate, end_date: paymentsSummaryEndDate }
+      : { payment_date: expressPaymentsDate };
+    api.getUncached("/express-payments", params)
+      .then((records) => {
+        if (active) setCombinedExpressPayments(records);
+      })
+      .catch((error) => {
+        if (!active) return;
+        setCombinedExpressPayments([]);
+        setCombinedExpressPaymentsError(apiError(error));
+      })
+      .finally(() => {
+        if (active) setCombinedExpressPaymentsLoading(false);
       });
     return () => { active = false; };
   }, [
@@ -299,6 +343,9 @@ export default function ClientPayments({ express = false }) {
   };
 
   const expressPaymentsTotal = expressPayments.reduce((total, record) => total + toCents(record.amount), 0) / 100;
+  const combinedExpressPaymentsTotal = combinedExpressPayments
+    .reduce((total, record) => total + toCents(record.amount), 0) / 100;
+  const combinedPaymentsTotal = expressPaymentsTotal + combinedExpressPaymentsTotal;
   const expressPaymentsReportTotal = expressPayments
     .reduce((total, record) => total + toCents(record.amount), 0) / 100;
 
@@ -334,6 +381,12 @@ export default function ClientPayments({ express = false }) {
             setExpressPaymentsDate(today());
             setPaymentsSummaryStartDate(today());
             setPaymentsSummaryEndDate(today());
+            setExpressPayments([]);
+            setExpressPaymentsError("");
+            setExpressPaymentsLoading(true);
+            setCombinedExpressPayments([]);
+            setCombinedExpressPaymentsError("");
+            setCombinedExpressPaymentsLoading(!express);
             setExpressPaymentsSummaryOpen(true);
           }}
           data-testid={express ? "express-payments-summary-open" : "payments-summary-open"}
@@ -647,10 +700,33 @@ export default function ClientPayments({ express = false }) {
             <div className="flex flex-wrap gap-3">
               <div className="rounded-lg bg-emerald-50 px-4 py-2">
                 <p className="text-xs text-slate-500">
-                  Payments {paymentsSummaryMode === "day" ? "on this date" : "in this period"}
+                  {express ? "Express Website Payments" : "Clients Payments and Balances"}
+                  {" "}{paymentsSummaryMode === "day" ? "on this date" : "in this period"}
                 </p>
                 <p className="font-mono font-bold text-emerald-700" data-testid={express ? "express-payments-summary-total" : "payments-summary-total"}>{fmtMoney(expressPaymentsTotal)}</p>
               </div>
+              {!express && <>
+                <div className="rounded-lg bg-blue-50 px-4 py-2">
+                  <p className="text-xs text-slate-500">Express Website Payments and Balances</p>
+                  <p className="font-mono font-bold text-blue-700" data-testid="combined-express-payments-total">
+                    {combinedExpressPaymentsLoading
+                      ? "Loading..."
+                      : combinedExpressPaymentsError
+                        ? "Unavailable"
+                        : fmtMoney(combinedExpressPaymentsTotal)}
+                  </p>
+                </div>
+                <div className="rounded-lg bg-violet-50 px-4 py-2">
+                  <p className="text-xs text-slate-500">Combined payments total</p>
+                  <p className="font-mono font-bold text-violet-700" data-testid="combined-payments-total">
+                    {expressPaymentsLoading || combinedExpressPaymentsLoading
+                      ? "Loading..."
+                      : expressPaymentsError || combinedExpressPaymentsError
+                        ? "Unavailable"
+                        : fmtMoney(combinedPaymentsTotal)}
+                  </p>
+                </div>
+              </>}
               {express && <div className="rounded-lg bg-blue-50 px-4 py-2">
                 <p className="text-xs text-slate-500">Automatically included in Daily Report</p>
                 <p className="font-mono font-bold text-blue-700" data-testid="express-payments-report-total">{fmtMoney(expressPaymentsReportTotal)}</p>
@@ -659,6 +735,11 @@ export default function ClientPayments({ express = false }) {
           </div>
 
           {expressPaymentsError && <p className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">{expressPaymentsError}</p>}
+          {!express && combinedExpressPaymentsError && (
+            <p className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">
+              Express Website payments could not be loaded, so the combined total is unavailable: {combinedExpressPaymentsError}
+            </p>
+          )}
           {expressPaymentsLoading ? (
             <p className="py-8 text-center text-sm text-slate-400" role="status">Loading payments...</p>
           ) : expressPayments.length === 0 ? (
