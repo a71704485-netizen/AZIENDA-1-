@@ -238,6 +238,7 @@ export default function Dashboard() {
   const [workerLinkSaving, setWorkerLinkSaving] = useState(false);
   const [workerPassword, setWorkerPassword] = useState("");
   const [workerPasswordSaved, setWorkerPasswordSaved] = useState(false);
+  const [dashboardCalculating, setDashboardCalculating] = useState(false);
   const [workerDraft, setWorkerDraft] = useState({
     name: "", username: "", email: "", worker_role: "", password: "",
     company_id: user?.company_id || "", allowed_sections: ["invoices"], stock_only: false,
@@ -248,6 +249,9 @@ export default function Dashboard() {
   });
   const canManageWorkers = !!(
     user?.is_owner || user?.is_company_owner || user?.role === "owner"
+  );
+  const isGlobalOwner = !!(
+    user?.is_primary_owner && user?.is_owner && !user?.is_worker
   );
 
   useEffect(() => {
@@ -303,12 +307,35 @@ export default function Dashboard() {
     };
   }, [period, customStart, customEnd, reload]);
 
+  const calculateDashboard = async () => {
+    if (dashboardCalculating) return;
+    setDashboardCalculating(true);
+    setLoadingError("");
+    const params = period === "custom"
+      ? { period, start_date: customStart, end_date: customEnd }
+      : { period };
+    try {
+      setD(await api.getUncached("/dashboard", params));
+    } catch (error) {
+      const message = apiError(error);
+      setLoadingError(message);
+      toast.error(message);
+    } finally {
+      setDashboardCalculating(false);
+    }
+  };
+
   if (!d && loadingError) return (
     <div className="rounded-xl border border-red-200 bg-red-50 p-5" role="alert">
       <p className="font-semibold text-red-800">Dashboard could not be loaded.</p>
       <p className="mt-1 text-sm text-red-700">{loadingError}</p>
-      <button onClick={() => setReload((value) => value + 1)} className="mt-3 rounded-lg border border-red-300 bg-white px-3 py-2 text-sm font-semibold text-red-700 hover:bg-red-100">
-        Try again
+      <button
+        onClick={isGlobalOwner ? calculateDashboard : () => setReload((value) => value + 1)}
+        disabled={dashboardCalculating}
+        className="mt-3 rounded-lg border border-red-300 bg-white px-3 py-2 text-sm font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
+        data-testid={isGlobalOwner ? "dashboard-calculate" : undefined}
+      >
+        {isGlobalOwner ? (dashboardCalculating ? "Calculating..." : "Calculate Dashboard") : "Try again"}
       </button>
     </div>
   );
@@ -624,7 +651,18 @@ export default function Dashboard() {
         <h1 className="mt-1 font-display text-4xl font-normal text-slate-900 sm:text-5xl">Business overview</h1>
         <p className="mt-1 font-display text-base italic text-slate-500">Performance, cash flow and daily operations</p>
         </div>
-        {canManageWorkers && <Btn onClick={() => { setWorkerDraft({ name: "", username: "", email: "", worker_role: "", password: "", company_id: workerCompanyId || user?.company_id || "", allowed_sections: ["invoices"], stock_only: false, is_supervisor: false, warehouse_ids: [], supervisor_password_actions: [], is_admin: false, can_edit_invoice_prices: false, write_permissions: defaultWorkerWritePermissions(["invoices"]) }); setWorkerModalOpen(true); }} data-testid="add-worker-open"><UserPlus size={16} /> Add Worker</Btn>}
+        <div className="flex flex-wrap gap-2">
+          {isGlobalOwner && <Btn
+            type="button"
+            onClick={calculateDashboard}
+            disabled={dashboardCalculating}
+            data-testid="dashboard-calculate"
+          >
+            <RefreshCw size={16} className={dashboardCalculating ? "animate-spin" : ""} />
+            {dashboardCalculating ? "Calculating..." : "Calculate Dashboard"}
+          </Btn>}
+          {canManageWorkers && <Btn onClick={() => { setWorkerDraft({ name: "", username: "", email: "", worker_role: "", password: "", company_id: workerCompanyId || user?.company_id || "", allowed_sections: ["invoices"], stock_only: false, is_supervisor: false, warehouse_ids: [], supervisor_password_actions: [], is_admin: false, can_edit_invoice_prices: false, write_permissions: defaultWorkerWritePermissions(["invoices"]) }); setWorkerModalOpen(true); }} data-testid="add-worker-open"><UserPlus size={16} /> Add Worker</Btn>}
+        </div>
       </div>
       <div className="dashboard-period-panel relative z-10 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-white/70 p-2" data-testid="dashboard-period-controls">
         <div className="flex flex-wrap gap-1.5" role="group" aria-label="Dashboard date range">
