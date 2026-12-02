@@ -14,7 +14,7 @@ import shutil
 import calendar
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
-from pydantic import BaseModel as _PydanticBaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel as _PydanticBaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from typing import Dict, List, Optional, Any, Literal
 from datetime import datetime, timezone, date, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -72,6 +72,14 @@ from backup_service import (
     restore_snapshot_to_copy,
     scheduled_backup_loop,
     verify_snapshot_object,
+)
+from google_sheets import (
+    GoogleSheetsClient,
+    GoogleSheetsError,
+    contains_formula,
+    map_sheet_row,
+    normalize_spreadsheet_id,
+    parse_sheet_values,
 )
 
 mongo_url = os.environ['MONGO_URL']
@@ -509,6 +517,7 @@ WORKER_SECTIONS = {
     "warehouse-c", "warehouse-chemical", "warehouse-chemical-inventory",
     "superiqfoam-monthly-sheet",
 }
+GOOGLE_SHEETS_API_PREFIX = "/api/settings/google-sheets/"
 
 def canonical_email(email):
     normalized = (email or "").strip().lower()
@@ -540,6 +549,7 @@ def enforce_superiqfoam_read_only(request, user):
             "/api/auth/logout",
             "/api/auth/device",
         }
+        and not request.url.path.startswith(GOOGLE_SHEETS_API_PREFIX)
         and not request.url.path.startswith(("/api/notifications/", "/api/assistant/sessions"))
     ):
         raise HTTPException(403, "Only the Global Owner can change SuperIQFoam company data")
@@ -861,6 +871,8 @@ def is_supervisor_password_endpoint(path):
     )
 
 async def require_supervisor_for_company_write(request, user):
+    if request.url.path.startswith(GOOGLE_SHEETS_API_PREFIX):
+        return
     if request.method in ("GET", "HEAD", "OPTIONS") or user.get("role") == "owner" \
             or is_supervisor_password_endpoint(request.url.path):
         return
@@ -14540,6 +14552,1190 @@ def _interface_settings_company_id(requested_company_id, user):
     return company_id
 
 
+GOOGLE_SHEETS_CATEGORIES = {
+    "customers": {
+        "collection": "customers",
+        "fields": (
+            "id", "name", "client_number", "phone", "email", "address", "city",
+            "default_zone", "payment_terms", "active",
+        ),
+        "importable": True,
+    },
+    "invoices": {
+        "collection": "invoices",
+        "fields": (
+            "id", "customer_id", "customer_name", "number", "date", "due_date",
+            "total", "amount_paid", "outstanding", "status", "items", "zone",
+            "customer_phone", "customer_city", "payment_terms", "reference", "destination", "notes", "discount",
+            "extra_charges", "delivery_fee", "tax_enabled", "tax_rate", "invoice_type",
+        ),
+        "importable": True,
+    },
+    "payments_received": {
+        "collection": "payments",
+        "fields": (
+            "id", "invoice_id", "customer_id", "invoice_number", "amount",
+            "method", "date", "reference", "reversed",
+        ),
+        "importable": True,
+    },
+    "outstanding_balance": {
+        "collection": "customers",
+        "fields": (
+            "customer_id", "customer_name", "outstanding", "invoices_outstanding",
+            "other_balance",
+        ),
+        "importable": False,
+    },
+    "expenses": {
+        "collection": "expenses",
+        "fields": (
+            "id", "description", "amount", "date", "category", "payment_method",
+            "reference", "vehicle_id", "notes",
+        ),
+        "importable": True,
+    },
+    "grv": {
+        "collection": "grvs",
+        "fields": (
+            "id", "supplier_id", "supplier_name", "received_date", "purpose",
+            "is_chemical", "vat_rate", "freight_cost", "delivery_note_number",
+            "received_by", "warehouse", "purchase_order_id", "notes", "items", "status",
+        ),
+        "importable": True,
+    },
+    "stock": {
+        "collection": "stock",
+        "fields": (
+            "id", "product", "size", "category", "current", "threshold", "zone",
+            "unit_cost", "selling_price",
+        ),
+        "importable": True,
+    },
+}
+GOOGLE_SHEETS_ACCOUNTING_CATEGORIES = (
+    "customers", "invoices", "payments_received", "outstanding_balance", "expenses", "grv",
+)
+
+
+class GoogleSheetsConnectionIn(BaseModel):
+    spreadsheet_id: str = Field(min_length=20, max_length=1000)
+
+
+class GoogleSheetsTabsIn(BaseModel):
+    worksheets: Dict[str, str]
+
+
+class GoogleSheetsPreviewIn(BaseModel):
+    scope: Literal["accounting", "stock", "all"]
+
+
+class GoogleSheetsCommitIn(BaseModel):
+    preview_id: str = Field(min_length=1, max_length=100)
+    approved_ids: List[str] = Field(default_factory=list, max_length=5000)
+
+
+def _google_sheets_require_access(user):
+    if user.get("_active_company_id") != "superiqfoam":
+        raise HTTPException(404, "Google Sheets integration is not available for this company")
+    require_settings_owner(user)
+
+
+async def _google_sheets_config():
+    return await db.google_sheets_integrations.find_one(
+        {"id": "google-sheets-integration"}, {"_id": 0},
+    ) or {"id": "google-sheets-integration", "spreadsheet_id": "", "worksheets": {}}
+
+
+async def _google_sheets_client_or_error(spreadsheet_id):
+    try:
+        return await asyncio.to_thread(GoogleSheetsClient, spreadsheet_id)
+    except GoogleSheetsError as error:
+        raise HTTPException(503, str(error)) from error
+
+
+def _google_sheets_error(error):
+    if isinstance(error, GoogleSheetsError):
+        raise HTTPException(502, str(error)) from error
+    raise error
+
+
+def _google_sheets_service_account_email():
+    raw = os.environ.get("GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON", "")
+    try:
+        account = json.loads(raw) if raw else {}
+        email = account.get("client_email", "") if isinstance(account, dict) else ""
+        return email if isinstance(email, str) else ""
+    except (json.JSONDecodeError, TypeError):
+        return ""
+
+
+async def _google_sheets_record_failed_history(scope, direction, user, error, history_id=None):
+    update_history = bool(history_id)
+    history_id = history_id or new_id()
+    error_message = str(error.detail) if isinstance(error, HTTPException) else str(error)
+    history = {
+        "id": history_id,
+        "created_at": now_iso(),
+        "completed_at": now_iso(),
+        "user_id": user["id"],
+        "user_name": user.get("name") or user.get("username") or user.get("email"),
+        "type": scope,
+        "direction": direction,
+        "records_processed": 0,
+        "records_imported": 0,
+        "records_exported": 0,
+        "conflicts": 0,
+        "errors": 1,
+        "error_details": [error_message[:500]],
+        "status": "failed",
+    }
+    if update_history:
+        await db.google_sheets_sync_history.update_one(
+            {"id": history_id}, {"$set": {key: value for key, value in history.items() if key != "id"}},
+        )
+    else:
+        await db.google_sheets_sync_history.insert_one(history)
+    await log_audit(
+        "google_sheets_sync", history_id, "sync_failed", user,
+        after={"scope": scope, "direction": direction, "error": error_message},
+    )
+    return history_id
+
+
+async def _google_sheets_records(category, user):
+    spec = GOOGLE_SHEETS_CATEGORIES[category]
+    collection = spec["collection"]
+    if category == "outstanding_balance":
+        customers = await listall("customers", limit=None)
+        records = []
+        for customer in customers:
+            summary = await customer_summary(customer["id"], user=user)
+            records.append({
+                "customer_id": customer["id"],
+                "customer_name": customer.get("name", ""),
+                "outstanding": summary["outstanding"],
+                "invoices_outstanding": summary["invoices_outstanding"],
+                "other_balance": summary["other_balance"],
+            })
+        return records
+    records = await listall(collection, limit=None)
+    if category == "invoices":
+        for record in records:
+            compute_invoice(record)
+            record["status"] = derive_status(record)
+    elif category == "stock":
+        for record in records:
+            await stock_current(record)
+            if not can_view_stock_costs(user):
+                record.pop("unit_cost", None)
+                record.pop("selling_price", None)
+    if category in {"invoices", "payments_received", "grv"}:
+        for record in records:
+            record["id"] = record.get("google_sheets_source_row_id") or record.get("id")
+    return records
+
+
+def _google_sheets_cell_column(index):
+    label = ""
+    while index:
+        index, remainder = divmod(index - 1, 26)
+        label = chr(65 + remainder) + label
+    return label
+
+
+def _google_sheets_json_cell(value):
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
+    if value is None:
+        return ""
+    if isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+def _google_sheets_sheet_range(title, cell):
+    return f"'{title.replace(chr(39), chr(39) * 2)}'!{cell}"
+
+
+def _google_sheets_row_key(category, mapped):
+    return str(mapped.get("customer_id") if category == "outstanding_balance" else mapped.get("id") or "").strip()
+
+
+def _google_sheets_compare_values(category, mapped, erp_record):
+    fields = GOOGLE_SHEETS_CATEGORIES[category]["fields"]
+    if category == "stock":
+        fields = ("current",)
+    monetary_fields = {
+        "amount", "total", "amount_paid", "outstanding", "invoices_outstanding",
+        "other_balance", "unit_cost", "selling_price", "freight_cost", "discount",
+        "extra_charges", "delivery_fee",
+    }
+    comparisons = []
+    for field in fields:
+        if field not in mapped:
+            continue
+        sheet_value = mapped[field]
+        erp_value = erp_record.get(field, "")
+        if field in {"items"}:
+            erp_value = json.dumps(erp_value or [], ensure_ascii=False, separators=(",", ":"), default=str)
+        if isinstance(erp_value, bool):
+            erp_value = str(erp_value).lower()
+        if field in {"amount", "total", "amount_paid", "outstanding", "invoices_outstanding", "other_balance", "current", "default_zone", "threshold", "zone", "unit_cost", "selling_price", "vat_rate", "freight_cost"}:
+            try:
+                equal = D(erp_value) == D(sheet_value)
+            except (InvalidOperation, ValueError, TypeError):
+                equal = False
+        else:
+            equal = str(erp_value if erp_value is not None else "").strip().casefold() == str(sheet_value if sheet_value is not None else "").strip().casefold()
+        if not equal:
+            difference = f"{erp_record.get(field, '')} → {sheet_value}"
+            if field in monetary_fields:
+                try:
+                    delta = D(sheet_value) - D(erp_value)
+                    direction = "higher" if delta > 0 else "lower"
+                    difference = f"R {abs(delta):,.2f} (Sheets {direction})"
+                except (InvalidOperation, ValueError, TypeError):
+                    pass
+            comparisons.append({
+                "field": field,
+                "erp_value": _google_sheets_json_cell(erp_record.get(field)),
+                "sheets_value": sheet_value,
+                "imported_value": sheet_value,
+                "difference": difference,
+            })
+    return comparisons
+
+
+def _google_sheets_import_values(category, mapped):
+    if category == "customers":
+        allowed = set(GOOGLE_SHEETS_CATEGORIES[category]["fields"])
+        return {key: value for key, value in mapped.items() if key in allowed}
+    if category == "expenses":
+        allowed = set(GOOGLE_SHEETS_CATEGORIES[category]["fields"])
+        return {key: value for key, value in mapped.items() if key in allowed}
+    if category == "invoices":
+        allowed = {
+            "customer_id", "customer_name", "customer_phone", "customer_city", "date",
+            "due_date", "zone", "payment_terms", "reference", "destination", "notes",
+            "items", "discount", "extra_charges", "delivery_fee", "client_number",
+            "tax_enabled", "tax_rate", "invoice_type",
+        }
+        values = {key: value for key, value in mapped.items() if key in allowed}
+        if isinstance(values.get("items"), str):
+            try:
+                values["items"] = json.loads(values["items"])
+            except json.JSONDecodeError as error:
+                raise ValueError("Invoice items must be valid JSON") from error
+        if not isinstance(values.get("items", []), list):
+            raise ValueError("Invoice items must be a JSON array")
+        return values
+    if category == "payments_received":
+        allowed = {"invoice_id", "amount", "method", "date", "reference"}
+        return {key: value for key, value in mapped.items() if key in allowed}
+    if category == "grv":
+        allowed = {
+            "supplier_id", "supplier_name", "received_date", "purpose", "is_chemical",
+            "vat_rate", "freight_cost", "delivery_note_number", "received_by",
+            "warehouse", "purchase_order_id", "notes", "items",
+        }
+        values = {key: value for key, value in mapped.items() if key in allowed}
+        if isinstance(values.get("items"), str):
+            try:
+                values["items"] = json.loads(values["items"])
+            except json.JSONDecodeError as error:
+                raise ValueError("GRV items must be valid JSON") from error
+        if not isinstance(values.get("items", []), list):
+            raise ValueError("GRV items must be a JSON array")
+        return values
+    if category == "stock":
+        return {"current": mapped.get("current")}
+    return {}
+
+
+async def _google_sheets_read_category(client, title, category):
+    response = await asyncio.to_thread(client.values, title)
+    raw_values = response.get("values", [])
+    try:
+        headers, sheet_rows = parse_sheet_values(raw_values)
+    except ValueError as error:
+        raise HTTPException(413, str(error)) from error
+    allowed = GOOGLE_SHEETS_CATEGORIES[category]["fields"]
+    if not headers:
+        raise HTTPException(400, f'The "{title}" worksheet is empty; add a header row first')
+    normalized_headers = [header.casefold() for header in headers if header]
+    if len(set(normalized_headers)) != len(normalized_headers):
+        raise HTTPException(400, f'The "{title}" worksheet has duplicate column headers')
+    if category != "outstanding_balance" and "id" not in {
+        header.strip().casefold() for header in headers
+    }:
+        raise HTTPException(400, f'The "{title}" worksheet must include an "id" column')
+    if category == "outstanding_balance" and "customer_id" not in {
+        header.strip().casefold() for header in headers
+    }:
+        raise HTTPException(400, f'The "{title}" worksheet must include a "customer_id" column')
+    return headers, sheet_rows, allowed, raw_values
+
+
+def _google_sheets_diff_counts(records):
+    return {
+        "found": len(records),
+        "new": sum(record["status"] == "new" for record in records),
+        "existing": sum(record["status"] == "existing" for record in records),
+        "modified": sum(record["status"] == "modified" for record in records),
+        "conflicts": sum(record["status"] == "conflict" for record in records),
+        "invalid": sum(record["status"] == "invalid" for record in records),
+    }
+
+
+def _google_sheets_import_idempotency_key(spreadsheet_id, category, stock_id, expected, target):
+    raw = f"{spreadsheet_id}:{category}:{stock_id}:{expected}:{target}".encode()
+    return f"google-sheets:{hashlib.sha256(raw).hexdigest()}"
+
+
+@api.get("/settings/google-sheets")
+async def get_google_sheets_status(user=Depends(get_current_user)):
+    _google_sheets_require_access(user)
+    config = await _google_sheets_config()
+    credential_configured = bool(os.environ.get("GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON"))
+    connected = False
+    connection_error = ""
+    spreadsheet_title = config.get("spreadsheet_title", "")
+    if config.get("spreadsheet_id"):
+        if not credential_configured:
+            connection_error = "Google Sheets service account is not configured on the server"
+        else:
+            try:
+                client = await _google_sheets_client_or_error(config["spreadsheet_id"])
+                metadata = await asyncio.to_thread(client.metadata)
+                connected = True
+                spreadsheet_title = metadata.get("properties", {}).get("title", spreadsheet_title)
+            except HTTPException as error:
+                connection_error = str(error.detail)
+    return {
+        "configured": credential_configured,
+        "service_account_email": _google_sheets_service_account_email(),
+        "connected": connected,
+        "connection_error": connection_error,
+        "spreadsheet_id": config.get("spreadsheet_id", ""),
+        "spreadsheet_title": spreadsheet_title,
+        "worksheets": config.get("worksheets", {}),
+    }
+
+
+@api.put("/settings/google-sheets/connection")
+async def connect_google_sheets(body: GoogleSheetsConnectionIn, user=Depends(get_current_user)):
+    _google_sheets_require_access(user)
+    try:
+        spreadsheet_id = normalize_spreadsheet_id(body.spreadsheet_id)
+        client = await _google_sheets_client_or_error(spreadsheet_id)
+        metadata = await asyncio.to_thread(client.metadata)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    except GoogleSheetsError as error:
+        _google_sheets_error(error)
+    current = await _google_sheets_config()
+    worksheets = current.get("worksheets", {}) if current.get("spreadsheet_id") == spreadsheet_id else {}
+    await db.google_sheets_integrations.update_one(
+        {"id": "google-sheets-integration"},
+        {"$set": {
+            "spreadsheet_id": spreadsheet_id,
+            "spreadsheet_title": metadata.get("properties", {}).get("title", ""),
+            "worksheets": worksheets,
+            "updated_at": now_iso(),
+            "updated_by": user["id"],
+        }},
+        upsert=True,
+    )
+    await log_audit("google_sheets", spreadsheet_id, "connected", user)
+    return await get_google_sheets_status(user)
+
+
+@api.get("/settings/google-sheets/worksheets")
+async def get_google_sheets_worksheets(user=Depends(get_current_user)):
+    _google_sheets_require_access(user)
+    config = await _google_sheets_config()
+    if not config.get("spreadsheet_id"):
+        raise HTTPException(409, "Connect a Google Sheets spreadsheet first")
+    try:
+        client = await _google_sheets_client_or_error(config["spreadsheet_id"])
+        metadata = await asyncio.to_thread(client.metadata)
+    except GoogleSheetsError as error:
+        _google_sheets_error(error)
+    return [
+        {"id": item["properties"]["sheetId"], "title": item["properties"]["title"]}
+        for item in metadata.get("sheets", [])
+    ]
+
+
+@api.put("/settings/google-sheets/worksheets")
+async def set_google_sheets_worksheets(body: GoogleSheetsTabsIn, user=Depends(get_current_user)):
+    _google_sheets_require_access(user)
+    config = await _google_sheets_config()
+    if not config.get("spreadsheet_id"):
+        raise HTTPException(409, "Connect a Google Sheets spreadsheet first")
+    if set(body.worksheets) - set(GOOGLE_SHEETS_CATEGORIES):
+        raise HTTPException(422, "Unknown Google Sheets data category")
+    try:
+        client = await _google_sheets_client_or_error(config["spreadsheet_id"])
+        metadata = await asyncio.to_thread(client.metadata)
+    except GoogleSheetsError as error:
+        _google_sheets_error(error)
+    available = {item["properties"]["title"] for item in metadata.get("sheets", [])}
+    worksheets = {category: title for category, title in body.worksheets.items() if title}
+    if any(title not in available for title in worksheets.values()):
+        raise HTTPException(422, "Choose worksheets from the connected spreadsheet")
+    if len(set(worksheets.values())) != len(worksheets):
+        raise HTTPException(422, "Each data category must use a different worksheet")
+    await db.google_sheets_integrations.update_one(
+        {"id": "google-sheets-integration"},
+        {"$set": {"worksheets": worksheets, "updated_at": now_iso(), "updated_by": user["id"]}},
+    )
+    await log_audit("google_sheets", config["spreadsheet_id"], "worksheets_updated", user, after=worksheets)
+    return {"worksheets": worksheets}
+
+
+@api.post("/settings/google-sheets/preview")
+async def preview_google_sheets_import(body: GoogleSheetsPreviewIn, user=Depends(get_current_user)):
+    _google_sheets_require_access(user)
+    config = await _google_sheets_config()
+    if not config.get("spreadsheet_id"):
+        error = HTTPException(409, "Connect a Google Sheets spreadsheet first")
+        await _google_sheets_record_failed_history(body.scope, "import", user, error)
+        raise error
+    categories = (
+        GOOGLE_SHEETS_ACCOUNTING_CATEGORIES if body.scope == "accounting"
+        else ("stock",) if body.scope == "stock"
+        else (*GOOGLE_SHEETS_ACCOUNTING_CATEGORIES, "stock")
+    )
+    selected = config.get("worksheets", {})
+    missing = [category for category in categories if not selected.get(category)]
+    if missing:
+        error = HTTPException(409, f"Select a worksheet for: {', '.join(missing)}")
+        await _google_sheets_record_failed_history(body.scope, "import", user, error)
+        raise error
+    try:
+        client = await _google_sheets_client_or_error(config["spreadsheet_id"])
+    except HTTPException as error:
+        await _google_sheets_record_failed_history(body.scope, "import", user, error)
+        raise
+    plans = []
+    category_errors = []
+    for category in categories:
+        title = selected[category]
+        try:
+            headers, sheet_rows, allowed_fields, raw_values = await _google_sheets_read_category(client, title, category)
+            existing = await _google_sheets_records(category, user)
+            identity_field = "customer_id" if category == "outstanding_balance" else "id"
+            by_id = {str(record.get(identity_field)): record for record in existing if record.get(identity_field)}
+            unknown_headers = [
+                header for header in headers
+                if header.strip() and header.strip().casefold() not in {field.casefold() for field in allowed_fields}
+            ]
+            stable_id_counts = {}
+            for _, row in sheet_rows:
+                row_mapping, _ = map_sheet_row(headers, row, allowed_fields)
+                row_stable_id = _google_sheets_row_key(category, row_mapping)
+                if row_stable_id:
+                    stable_id_counts[row_stable_id] = stable_id_counts.get(row_stable_id, 0) + 1
+            for row_number, raw_row in sheet_rows:
+                mapped, _ = map_sheet_row(headers, raw_row, allowed_fields)
+                stable_id = _google_sheets_row_key(category, mapped)
+                duplicate_stable_id = stable_id_counts.get(stable_id, 0) > 1
+                record_id = f"{category}:{stable_id or row_number}"
+                if duplicate_stable_id:
+                    record_id = f"{record_id}:row:{row_number}"
+                source_row = raw_values[row_number - 1] if row_number - 1 < len(raw_values) else []
+                source_hash = hashlib.sha256(json.dumps(source_row, ensure_ascii=False).encode()).hexdigest()
+                header_row = raw_values[0] if raw_values else []
+                header_hash = hashlib.sha256(json.dumps(header_row, ensure_ascii=False).encode()).hexdigest()
+                existing_record = by_id.get(stable_id)
+                matched_by_external_key = False
+                external_key = None
+                if category in ("invoices", "payments_received", "grv") and stable_id:
+                    external_key = _google_sheets_import_idempotency_key(
+                        config["spreadsheet_id"], category, stable_id, "", "",
+                    )
+                    idempotency_field = "google_sheets_source_id" if category == "grv" else "idempotency_key"
+                    idempotent_record = await db[GOOGLE_SHEETS_CATEGORIES[category]["collection"]].find_one(
+                        {idempotency_field: external_key}, {"_id": 0},
+                    )
+                    if idempotent_record:
+                        existing_record = idempotent_record
+                        matched_by_external_key = True
+                message = ""
+                changes = _google_sheets_compare_values(category, mapped, existing_record) if existing_record else []
+                if matched_by_external_key:
+                    changes = [
+                        change for change in changes
+                        if change["field"] not in {"id", "number", "total", "amount_paid", "outstanding"}
+                    ]
+                validation_error = ""
+                try:
+                    if category == "customers":
+                        CustomerIn(**{key: value for key, value in mapped.items() if key != "id"})
+                    elif category == "expenses":
+                        ExpenseIn(**{key: value for key, value in mapped.items() if key != "id"})
+                    elif category == "invoices":
+                        invoice_values = _google_sheets_import_values(category, mapped)
+                        invoice_values.update({"status": "draft", "deduct_stock": False})
+                        InvoiceIn(**invoice_values)
+                        if str(mapped.get("status", "")).strip().lower() != "draft":
+                            raise ValueError("Only draft invoices can be imported; posted invoices stay ERP-managed")
+                        if not invoice_values.get("items"):
+                            raise ValueError("Draft invoices need at least one invoice item")
+                        if not await db.customers.find_one({"id": mapped.get("customer_id")}, {"_id": 1}):
+                            raise ValueError("The referenced customer ID does not exist in this company")
+                    elif category == "payments_received":
+                        payment_values = _google_sheets_import_values(category, mapped)
+                        payment = PaymentIn(**payment_values)
+                        if mapped.get("reversed") and str(mapped.get("reversed")).strip().lower() not in ("false", "0"):
+                            raise ValueError("Reversed payments cannot be imported")
+                        invoice = await db.invoices.find_one({"id": mapped.get("invoice_id")}, {"_id": 0})
+                        if not invoice:
+                            raise ValueError("The referenced invoice ID does not exist in this company")
+                        if invoice.get("archived") or invoice.get("status") in ("draft", "void") or not invoice.get("number"):
+                            raise ValueError("Payments can only be imported against an active issued invoice")
+                        payments = await listall("payments", {
+                            "invoice_id": invoice["id"],
+                            "reversed": {"$ne": True},
+                            "archived": {"$ne": True},
+                        }, limit=None)
+                        invoice["amount_paid"] = dsum(record.get("amount", 0) for record in payments)
+                        compute_invoice(invoice)
+                        if r2(payment.amount) > r2(invoice["outstanding"]):
+                            raise ValueError(
+                                f'Payment exceeds current invoice balance of R {invoice["outstanding"]:.2f}'
+                            )
+                    elif category == "grv":
+                        grv_body = GRVIn(**_google_sheets_import_values(category, mapped))
+                        if str(mapped.get("status", "")).strip().lower() != "draft":
+                            raise ValueError("Only draft GRVs can be imported; confirmed receipts stay ERP-managed")
+                        if not grv_body.items:
+                            raise ValueError("A GRV needs at least one receipt line")
+                        if not grv_body.supplier_id and not grv_body.supplier_name:
+                            raise ValueError("A supplier is required")
+                        if grv_body.supplier_id and not await db.suppliers.find_one(
+                            {"id": grv_body.supplier_id}, {"_id": 1},
+                        ):
+                            raise ValueError("The referenced supplier ID does not exist in this company")
+                        if grv_body.purpose == "raw_material":
+                            _raw_grv_items(grv_body.items, grv_body.is_chemical)
+                        else:
+                            await _grv_items_from_request(grv_body.items)
+                    elif category == "stock" and mapped.get("current") not in (None, ""):
+                        stock_quantity = float(mapped["current"])
+                        if not math.isfinite(stock_quantity) or stock_quantity < 0:
+                            raise ValueError("Current stock must be a non-negative finite quantity")
+                except (ValidationError, ValueError, TypeError) as error:
+                    validation_error = str(error)
+                except HTTPException as error:
+                    validation_error = str(error.detail)
+                if contains_formula(source_row):
+                    status, message = "invalid", "Formula cells are not imported; use literal values"
+                elif not stable_id:
+                    status, message = "invalid", "A stable ERP identifier is required"
+                elif duplicate_stable_id:
+                    status, message = "invalid", "This stable ID appears more than once in the worksheet"
+                elif validation_error:
+                    status, message = "invalid", validation_error
+                elif not existing_record:
+                    status = "new" if GOOGLE_SHEETS_CATEGORIES[category]["importable"] else "conflict"
+                    if status == "conflict":
+                        message = "This transaction type is ERP-managed and can only be exported"
+                    elif category == "invoices":
+                        message = "Approval creates an ERP draft only; it does not issue the invoice or deduct stock"
+                    elif category == "payments_received":
+                        message = "Approval records this payment against the linked invoice using ERP payment rules"
+                    elif category == "grv":
+                        message = "Approval creates a draft GRV only; stock is unchanged until the ERP receiving workflow confirms it"
+                elif changes:
+                    status = "modified" if category == "customers" else "conflict"
+                    if category == "stock" and "current" in mapped:
+                        status = "conflict"
+                    elif category not in ("customers", "stock"):
+                        message = "ERP is the source of truth for posted accounting transactions and derived balances"
+                else:
+                    status = "existing"
+                if category == "stock" and status in ("new", "modified"):
+                    status = "invalid"
+                    message = "Stock must match an existing product by its stable ERP ID"
+                if unknown_headers:
+                    message = (message + "; " if message else "") + (
+                        "Unmapped sheet columns: " + ", ".join(unknown_headers[:10])
+                    )
+                importable = status in ("new", "modified", "conflict") and (
+                    category == "customers" or (category == "stock" and status == "conflict")
+                    or (category == "expenses" and status == "new")
+                    or (category in ("invoices", "payments_received") and status == "new")
+                    or (category == "grv" and status == "new")
+                )
+                related_transactions = []
+                if category == "outstanding_balance" and existing_record and changes:
+                    summary = await customer_summary(stable_id, user=user)
+                    other_balance_payments = await listall(
+                        "payments", {
+                            "customer_id": stable_id,
+                            "other_balance_payment": True,
+                        }, ("created_at", -1), limit=None,
+                    )
+                    related_transactions.extend(
+                        {
+                            "type": "invoice",
+                            "id": invoice.get("id"),
+                            "reference": invoice.get("number") or invoice.get("id"),
+                            "date": invoice.get("date", ""),
+                            "status": invoice.get("status", ""),
+                            "total": invoice.get("total", 0),
+                            "amount_paid": invoice.get("amount_paid", 0),
+                            "outstanding": invoice.get("outstanding", 0),
+                        }
+                        for invoice in summary["invoices"]
+                        if invoice.get("status") not in {"draft", "void"}
+                    )
+                    related_transactions.extend(
+                        {
+                            "type": "advance payment" if payment.get("advance_payment") else "payment",
+                            "id": payment.get("id"),
+                            "reference": payment.get("invoice_number") or payment.get("reference") or payment.get("id"),
+                            "invoice_id": payment.get("invoice_id"),
+                            "date": payment.get("date", ""),
+                            "amount": payment.get("amount", 0),
+                            "status": "reversed" if payment.get("reversed") else "archived" if payment.get("archived") else "recorded",
+                        }
+                        for payment in summary["payments"]
+                    )
+                    related_transactions.extend(
+                        {
+                            "type": "other balance payment",
+                            "id": payment.get("id"),
+                            "reference": payment.get("reference") or payment.get("id"),
+                            "date": payment.get("date", ""),
+                            "amount": payment.get("amount", 0),
+                            "status": "reversed" if payment.get("reversed") else "recorded",
+                        }
+                        for payment in other_balance_payments
+                    )
+                plans.append({
+                    "record_id": record_id,
+                    "category": category,
+                    "sheet_title": title,
+                    "row_number": row_number,
+                    "source_hash": source_hash,
+                    "header_hash": header_hash,
+                    "stable_id": stable_id,
+                    "status": status,
+                    "message": message,
+                    "importable": importable,
+                    "fields": changes,
+                    "related_transactions": related_transactions,
+                    "mapped": mapped,
+                    "erp_snapshot": {
+                        field: existing_record.get(field)
+                        for field in GOOGLE_SHEETS_CATEGORIES[category]["fields"]
+                    } if existing_record else None,
+                })
+        except GoogleSheetsError as error:
+            category_errors.append({"category": category, "error": str(error)})
+        except HTTPException as error:
+            category_errors.append({"category": category, "error": str(error.detail)})
+    counts = _google_sheets_diff_counts(plans)
+    preview_id = new_id()
+    history_id = new_id()
+    expires_at = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
+    record = {
+        "id": preview_id,
+        "history_id": history_id,
+        "scope": body.scope,
+        "spreadsheet_id": config["spreadsheet_id"],
+        "worksheets": {category: selected[category] for category in categories},
+        "plans": plans,
+        "counts": counts,
+        "category_errors": category_errors,
+        "status": "preview",
+        "created_at": now_iso(),
+        "created_by": user["id"],
+        "expires_at": expires_at,
+    }
+    await db.google_sheets_sync_previews.insert_one(record)
+    history = {
+        "id": history_id,
+        "created_at": now_iso(),
+        "user_id": user["id"],
+        "user_name": user.get("name") or user.get("username") or user.get("email"),
+        "type": body.scope,
+        "direction": "import",
+        "records_processed": counts["found"],
+        "records_imported": 0,
+        "records_exported": 0,
+        "conflicts": counts["conflicts"],
+        "errors": len(category_errors) + counts["invalid"],
+        "error_details": [
+            f'{item["category"]}: {item["error"][:500]}'
+            for item in category_errors[:100]
+        ],
+        "status": "preview",
+    }
+    await db.google_sheets_sync_history.insert_one(history)
+    await log_audit("google_sheets_sync", history_id, "preview_created", user, after=counts)
+    return {
+        "preview_id": preview_id,
+        "scope": body.scope,
+        "counts": counts,
+        "category_errors": category_errors,
+        "records": [
+            {
+                key: value for key, value in plan.items()
+                if key not in {"mapped", "erp_snapshot", "source_hash", "header_hash"}
+            }
+            for plan in plans
+        ],
+        "import_limits": {
+            "customers": "New customers and non-financial customer details can be imported after approval.",
+            "invoices": "Only new draft invoices can be imported; they are not issued and do not deduct stock.",
+            "payments_received": "Payments can only be imported against an existing issued invoice and are posted through ERP payment validation.",
+            "expenses": "New expenses can be imported after approval and existing expense authorization checks.",
+            "grv": "New GRVs are imported as drafts; they do not change stock until confirmed in the ERP.",
+            "stock": "Quantity changes require explicit approval and are recorded as idempotent adjustment movements.",
+            "transactions": "Posted invoices and calculated balances remain ERP-managed; imports create invoice/GRV drafts or add validated payments.",
+        },
+    }
+
+
+@api.post("/settings/google-sheets/commit")
+async def commit_google_sheets_import(body: GoogleSheetsCommitIn, user=Depends(get_current_user)):
+    _google_sheets_require_access(user)
+    preview = await db.google_sheets_sync_previews.find_one(
+        {"id": body.preview_id, "status": "preview"}, {"_id": 0},
+    )
+    if not preview or parse_dt(preview.get("expires_at")) < datetime.now(timezone.utc):
+        raise HTTPException(409, "This preview has expired; create a new preview before importing")
+    if preview["scope"] == "all" and preview.get("category_errors"):
+        raise HTTPException(409, "Resolve all worksheet structure errors before approving SYNC ALL")
+    plans_by_id = {plan["record_id"]: plan for plan in preview["plans"]}
+    if len(set(body.approved_ids)) != len(body.approved_ids):
+        raise HTTPException(422, "A preview record can only be approved once")
+    if any(record_id not in plans_by_id or not plans_by_id[record_id]["importable"] for record_id in body.approved_ids):
+        raise HTTPException(422, "Only eligible preview records can be approved")
+    if preview["created_by"] != user["id"] and not is_global_owner_account(user):
+        raise HTTPException(403, "Only the user who created this preview or the Global Owner can approve it")
+    config = await _google_sheets_config()
+    if config.get("spreadsheet_id") != preview["spreadsheet_id"]:
+        raise HTTPException(409, "The connected spreadsheet changed; create a new preview")
+    if not preview.get("worksheets") or any(
+        config.get("worksheets", {}).get(category) != title
+        for category, title in preview["worksheets"].items()
+    ):
+        raise HTTPException(409, "Worksheet selections changed; create a new preview")
+    client = await _google_sheets_client_or_error(config["spreadsheet_id"])
+    claimed = await db.google_sheets_sync_previews.update_one(
+        {
+            "id": preview["id"],
+            "status": "preview",
+            "expires_at": {"$gt": now_iso()},
+        },
+        {"$set": {"status": "applying", "approved_by": user["id"], "approved_at": now_iso()}},
+    )
+    if claimed.modified_count != 1:
+        raise HTTPException(409, "This preview is already being applied or has expired")
+    selected_ids = set(body.approved_ids)
+    imported = 0
+    errors = [
+        {"category": item["category"], "error": item["error"]}
+        for item in preview.get("category_errors", [])
+    ]
+    sheet_cache = {}
+    for plan in preview["plans"]:
+        if plan["record_id"] not in selected_ids:
+            continue
+        try:
+            if plan["sheet_title"] not in sheet_cache:
+                sheet_cache[plan["sheet_title"]] = (
+                    await asyncio.to_thread(client.values, plan["sheet_title"])
+                ).get("values", [])
+            current_values = sheet_cache[plan["sheet_title"]]
+            current_header = current_values[0] if current_values else []
+            current_header_hash = hashlib.sha256(
+                json.dumps(current_header, ensure_ascii=False).encode(),
+            ).hexdigest()
+            expected_header_hash = plan.get("header_hash")
+            if not expected_header_hash or not secrets.compare_digest(current_header_hash, expected_header_hash):
+                raise HTTPException(409, "The worksheet headers changed after preview; preview it again")
+            row_number = plan["row_number"]
+            if row_number > len(current_values):
+                raise HTTPException(409, "The Google Sheets row changed after preview; preview it again")
+            current_hash = hashlib.sha256(
+                json.dumps(current_values[row_number - 1], ensure_ascii=False).encode(),
+            ).hexdigest()
+            if not secrets.compare_digest(current_hash, plan["source_hash"]):
+                raise HTTPException(409, "The Google Sheets row changed after preview; preview it again")
+            category = plan["category"]
+            values = _google_sheets_import_values(category, plan["mapped"])
+            if category == "customers":
+                before = await db.customers.find_one({"id": plan["stable_id"]}, {"_id": 0})
+                expected = plan.get("erp_snapshot")
+                if before and expected is None:
+                    raise HTTPException(409, "The customer was created after preview; review the new record")
+                if expected and not before:
+                    raise HTTPException(409, "The customer was removed after preview; review the record")
+                if before:
+                    for field, value in expected.items():
+                        if before.get(field) != value:
+                            raise HTTPException(409, f"Customer field {field} changed in the ERP after preview")
+                    body_data = {
+                        field: values.get(field, before.get(field))
+                        for field in CustomerIn.model_fields
+                        if field not in {"other_balance", "other_balance_express"}
+                    }
+                    imported_body = CustomerIn(**body_data)
+                    updated = await edit_customer(plan["stable_id"], imported_body, user=user)
+                    await log_audit(
+                        "customer", plan["stable_id"], "google_sheets_imported", user,
+                        before=before, after=updated,
+                    )
+                else:
+                    if await db.customers.find_one({"id": plan["stable_id"]}, {"_id": 1}):
+                        raise HTTPException(409, "This customer ID already exists")
+                    imported_body = CustomerIn(**values)
+                    record = await insert("customers", {**imported_body.model_dump(), "id": plan["stable_id"]})
+                    await log_audit("customer", record["id"], "google_sheets_imported", user, after=record)
+                    await emit_workflow_event("customer.created", record)
+            elif category == "expenses":
+                if plan.get("erp_snapshot") is not None or await db.expenses.find_one({"id": plan["stable_id"]}, {"_id": 1}):
+                    raise HTTPException(409, "This expense ID already exists")
+                expense_body = ExpenseIn(**values)
+                _check_expense(expense_body, user)
+                authorization = await consume_expense_authorization(None, None, "create", user)
+                expense_data = expense_body.model_dump()
+                expense_data.pop("edit_reason", None)
+                expense_data.pop("supervisor_authorization", None)
+                expense_data["amount"] = r2(expense_data["amount"])
+                expense_data["supervisor_approved_by"] = authorization["supervisor_id"]
+                record = await insert("expenses", {
+                    **expense_data,
+                    "id": plan["stable_id"],
+                    "google_sheets_spreadsheet_id": config["spreadsheet_id"],
+                    "google_sheets_source_row_id": plan["stable_id"],
+                })
+                await log_audit("expense", record["id"], "google_sheets_imported", user, after=record)
+                await emit_workflow_event("expense.recorded", record)
+            elif category == "invoices":
+                if await db.invoices.find_one({"idempotency_key": _google_sheets_import_idempotency_key(
+                    config["spreadsheet_id"], category, plan["stable_id"], "", "",
+                )}, {"_id": 1}):
+                    raise HTTPException(409, "This invoice draft was created after preview")
+                invoice_values = values
+                invoice_values.update({
+                    "status": "draft",
+                    "deduct_stock": False,
+                    "idempotency_key": _google_sheets_import_idempotency_key(
+                        config["spreadsheet_id"], category, plan["stable_id"], "", "",
+                    ),
+                })
+                created_invoice = await create_invoice(InvoiceIn(**invoice_values), user=user)
+                await db.invoices.update_one(
+                    {"id": created_invoice["id"]},
+                    {"$set": {
+                        "google_sheets_spreadsheet_id": config["spreadsheet_id"],
+                        "google_sheets_source_row_id": plan["stable_id"],
+                    }},
+                )
+            elif category == "payments_received":
+                idempotency_key = _google_sheets_import_idempotency_key(
+                    config["spreadsheet_id"], category, plan["stable_id"], "", "",
+                )
+                payment_values = {key: value for key, value in values.items() if key != "id"}
+                payment_values["idempotency_key"] = idempotency_key
+                payment_record = await record_payment(
+                    str(payment_values.pop("invoice_id")),
+                    PaymentIn(**payment_values),
+                    user=user,
+                )
+                await db.payments.update_one(
+                    {"id": payment_record["id"]},
+                    {"$set": {
+                        "google_sheets_spreadsheet_id": config["spreadsheet_id"],
+                        "google_sheets_source_row_id": plan["stable_id"],
+                    }},
+                )
+            elif category == "grv":
+                source_id = _google_sheets_import_idempotency_key(
+                    config["spreadsheet_id"], category, plan["stable_id"], "", "",
+                )
+                if await db.grvs.find_one({"google_sheets_source_id": source_id}, {"_id": 1}):
+                    raise HTTPException(409, "This draft GRV was created after preview")
+                values["google_sheets_source_id"] = source_id
+                created_grv = await create_grv(GRVIn(**values), user=user)
+                await db.grvs.update_one(
+                    {"id": created_grv["id"]},
+                    {"$set": {
+                        "google_sheets_spreadsheet_id": config["spreadsheet_id"],
+                        "google_sheets_source_row_id": plan["stable_id"],
+                    }},
+                )
+            elif category == "stock":
+                target = float(values.get("current"))
+                expected = float((plan.get("erp_snapshot") or {}).get("current", 0))
+                async with StockLock([plan["stable_id"]]):
+                    stock = await db.stock.find_one({"id": plan["stable_id"]}, {"_id": 0})
+                    if not stock:
+                        raise HTTPException(409, "The stock item no longer exists")
+                    await stock_current(stock)
+                    if r2(stock["current"]) != r2(expected):
+                        raise HTTPException(409, "Stock quantity changed in the ERP after preview")
+                    delta = r2(target - stock["current"])
+                    if delta:
+                        movement_type = "adjustment_in" if delta > 0 else "adjustment_out"
+                        dedupe_key = _google_sheets_import_idempotency_key(
+                            config["spreadsheet_id"], category, plan["stable_id"], expected, target,
+                        )
+                        movement = await post_movement(
+                            stock, movement_type, abs(delta), user,
+                            reason="Approved Google Sheets stock import",
+                            reference=f"Google Sheets row {plan['row_number']}",
+                            dedupe_key=dedupe_key,
+                        )
+                        await log_audit(
+                            "stock_movement", movement["id"], "google_sheets_imported",
+                            user, after=movement, reason="Approved Google Sheets stock import",
+                        )
+                    refreshed = await db.stock.find_one({"id": plan["stable_id"]}, {"_id": 0})
+                    await stock_current(refreshed)
+                    if r2(refreshed["current"]) != r2(target):
+                        raise HTTPException(409, "Stock verification did not match the approved quantity")
+            imported += 1
+        except HTTPException as error:
+            errors.append({"record_id": plan["record_id"], "error": str(error.detail)})
+        except DuplicateKeyError:
+            errors.append({"record_id": plan["record_id"], "error": "A duplicate ERP record already exists"})
+        except GoogleSheetsError as error:
+            errors.append({"record_id": plan["record_id"], "error": str(error)})
+        except (ValueError, TypeError) as error:
+            errors.append({"record_id": plan["record_id"], "error": str(error)})
+    records_exported = 0
+    if preview["scope"] == "all":
+        try:
+            export_result = await _google_sheets_export_scope(
+                "all", user, history_id=preview["history_id"],
+            )
+            records_exported = export_result["records_exported"]
+            errors.extend(export_result["errors"])
+        except HTTPException as error:
+            errors.append({"category": "export", "error": str(error.detail)})
+    status = "success" if not errors else "partial" if imported or records_exported else "failed"
+    await db.google_sheets_sync_previews.update_one(
+        {"id": preview["id"]}, {"$set": {"status": "completed", "completed_at": now_iso()}},
+    )
+    await db.google_sheets_sync_history.update_one(
+        {"id": preview["history_id"]},
+        {"$set": {
+            "records_processed": preview["counts"]["found"] + records_exported,
+            "records_imported": imported,
+            "records_exported": records_exported,
+            "direction": "sync" if preview["scope"] == "all" else "import",
+            "conflicts": preview["counts"]["conflicts"],
+            "errors": len(errors) + preview["counts"]["invalid"],
+            "error_details": [
+                f'{item.get("category", item.get("record_id", "sync"))}: {item["error"][:500]}'
+                for item in errors[:100]
+            ],
+            "status": status,
+            "completed_at": now_iso(),
+            "approved_by": user["id"],
+            "approved_records": len(body.approved_ids),
+        }},
+    )
+    await log_audit(
+        "google_sheets_sync", preview["history_id"], "import_completed", user,
+        after={"imported": imported, "errors": errors, "approved_records": len(body.approved_ids)},
+    )
+    return {
+        "status": status,
+        "records_imported": imported,
+        "records_exported": records_exported,
+        "errors": errors,
+    }
+
+
+@api.post("/settings/google-sheets/export")
+async def export_google_sheets(body: GoogleSheetsPreviewIn, user=Depends(get_current_user)):
+    return await _google_sheets_export_scope(body.scope, user)
+
+
+async def _google_sheets_export_scope(scope, user, history_id=None):
+    _google_sheets_require_access(user)
+    body = GoogleSheetsPreviewIn(scope=scope)
+    config = await _google_sheets_config()
+    if not config.get("spreadsheet_id"):
+        error = HTTPException(409, "Connect a Google Sheets spreadsheet first")
+        await _google_sheets_record_failed_history(body.scope, "export", user, error, history_id)
+        raise error
+    categories = (
+        GOOGLE_SHEETS_ACCOUNTING_CATEGORIES if body.scope == "accounting"
+        else ("stock",) if body.scope == "stock"
+        else (*GOOGLE_SHEETS_ACCOUNTING_CATEGORIES, "stock")
+    )
+    selected = config.get("worksheets", {})
+    missing = [category for category in categories if not selected.get(category)]
+    if missing:
+        error = HTTPException(409, f"Select a worksheet for: {', '.join(missing)}")
+        await _google_sheets_record_failed_history(body.scope, "export", user, error, history_id)
+        raise error
+    try:
+        client = await _google_sheets_client_or_error(config["spreadsheet_id"])
+    except HTTPException as error:
+        await _google_sheets_record_failed_history(body.scope, "export", user, error, history_id)
+        raise
+    exported = 0
+    errors = []
+    for category in categories:
+        title = selected[category]
+        try:
+            response = await asyncio.to_thread(client.values, title)
+            values = response.get("values", [])
+            empty_sheet = not values
+            fields = GOOGLE_SHEETS_CATEGORIES[category]["fields"]
+            headers = [str(value).strip() for value in values[0]] if values else []
+            if not headers:
+                headers = list(fields)
+                values = [headers]
+            normalized = {header.casefold(): index for index, header in enumerate(headers) if header}
+            if len(normalized) != len([header for header in headers if header]):
+                raise HTTPException(409, f'The "{title}" worksheet has duplicate column headers')
+            key_field = "customer_id" if category == "outstanding_balance" else "id"
+            if key_field.casefold() not in normalized:
+                raise HTTPException(409, f'The "{title}" worksheet must include a "{key_field}" column')
+            unknown = [header for header in headers if header and header.casefold() not in {field.casefold() for field in fields}]
+            if unknown:
+                raise HTTPException(409, f'The "{title}" worksheet has unsupported columns: {", ".join(unknown[:8])}')
+            if not values:
+                values = [headers]
+            rows_by_id = {}
+            for index, row in enumerate(values[1:], start=2):
+                mapped_values = [
+                    row[column_index] if column_index < len(row) else ""
+                    for column_index in normalized.values()
+                ]
+                if contains_formula(mapped_values):
+                    raise HTTPException(409, f'The "{title}" worksheet contains formula cells in mapped columns')
+                key_index = normalized[key_field.casefold()]
+                record_id = str(row[key_index]).strip() if key_index < len(row) else ""
+                if record_id:
+                    if record_id in rows_by_id:
+                        raise HTTPException(409, f'The "{title}" worksheet contains duplicate ID {record_id}')
+                    rows_by_id[record_id] = index
+            records = await _google_sheets_records(category, user)
+            record_updates = []
+            for record in records:
+                record_id = str(record.get(key_field) or "")
+                if not record_id:
+                    continue
+                row_number = rows_by_id.get(record_id)
+                if row_number is None:
+                    row_number = len(values) + 1
+                    values.append([])
+                    rows_by_id[record_id] = row_number
+                row_updates = []
+                for header, column_index in normalized.items():
+                    field = next(field for field in fields if field.casefold() == header)
+                    if field not in record:
+                        continue
+                    cell = f"{_google_sheets_cell_column(column_index + 1)}{row_number}"
+                    row_updates.append({
+                        "range": _google_sheets_sheet_range(title, cell),
+                        "values": [[_google_sheets_json_cell(record.get(field))]],
+                    })
+                record_updates.append(row_updates)
+            for start in range(0, len(record_updates), 25):
+                data = [
+                    request
+                    for row_updates in record_updates[start:start + 25]
+                    for request in row_updates
+                ]
+                if empty_sheet and start == 0:
+                    data.insert(0, {
+                        "range": _google_sheets_sheet_range(title, "A1"),
+                        "values": [headers],
+                    })
+                if data:
+                    await asyncio.to_thread(client.update_values, data)
+                    exported += len(record_updates[start:start + 25])
+            if empty_sheet and not record_updates:
+                await asyncio.to_thread(client.update_values, [{
+                    "range": _google_sheets_sheet_range(title, "A1"),
+                    "values": [headers],
+                }])
+        except GoogleSheetsError as error:
+            errors.append({"category": category, "error": str(error)})
+        except HTTPException as error:
+            errors.append({"category": category, "error": str(error.detail)})
+    status = "success" if not errors else "partial" if exported else "failed"
+    update_history = bool(history_id)
+    history_id = history_id or new_id()
+    history = {
+        "id": history_id,
+        "created_at": now_iso(),
+        "completed_at": now_iso(),
+        "user_id": user["id"],
+        "user_name": user.get("name") or user.get("username") or user.get("email"),
+        "type": body.scope,
+        "direction": "export",
+        "records_processed": exported + len(errors),
+        "records_imported": 0,
+        "records_exported": exported,
+        "conflicts": 0,
+        "errors": len(errors),
+        "error_details": [
+            f'{item["category"]}: {item["error"][:500]}'
+            for item in errors[:100]
+        ],
+        "status": status,
+    }
+    if update_history:
+        await db.google_sheets_sync_history.update_one(
+            {"id": history_id},
+            {"$set": {
+                **{key: value for key, value in history.items() if key != "id"},
+                "direction": "sync",
+            }},
+        )
+    else:
+        await db.google_sheets_sync_history.insert_one(history)
+    await log_audit(
+        "google_sheets_sync", history_id, "export_completed", user,
+        after={"exported": exported, "errors": errors},
+    )
+    return {"status": status, "records_exported": exported, "errors": errors}
+
+
+@api.get("/settings/google-sheets/history")
+async def get_google_sheets_history(
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    user_id: Optional[str] = None,
+    sync_type: Optional[str] = None,
+    status: Optional[str] = None,
+    user=Depends(get_current_user),
+):
+    _google_sheets_require_access(user)
+    query = {}
+    if user_id:
+        query["user_id"] = user_id
+    if sync_type in {"accounting", "stock", "all"}:
+        query["type"] = sync_type
+    if status in {"preview", "success", "partial", "failed"}:
+        query["status"] = status
+    if start_date or end_date:
+        query["created_at"] = {}
+        if start_date:
+            query["created_at"]["$gte"] = start_date
+        if end_date:
+            query["created_at"]["$lte"] = f"{end_date}T23:59:59"
+    return await db.google_sheets_sync_history.find(query, {"_id": 0}).sort(
+        "created_at", -1,
+    ).limit(500).to_list(500)
+
+
 @api.get("/settings")
 async def get_settings(user=Depends(get_current_user)):
     s = await db.settings.find_one({"id": "singleton"}, {"_id": 0})
@@ -15668,12 +16864,21 @@ class GRVIn(BaseModel):
     warehouse: Optional[str] = ""
     notes: Optional[str] = ""
     items: List[GRVLineIn] = Field(default_factory=list)
+    google_sheets_source_id: Optional[str] = Field(default="", max_length=200)
 
     @field_validator("vat_rate")
     @classmethod
     def vat_rate_is_finite(cls, value):
         if not math.isfinite(value):
             raise ValueError("VAT percentage must be finite")
+        return value
+
+    @field_validator("google_sheets_source_id")
+    @classmethod
+    def validate_google_sheets_source_id(cls, value):
+        value = (value or "").strip()
+        if value and not value.startswith("google-sheets:"):
+            raise ValueError("Invalid Google Sheets source identifier")
         return value
 
 class GRVTotalOverrideIn(BaseModel):
@@ -16787,6 +17992,13 @@ async def get_grvs(
 
 @api.post("/grvs")
 async def create_grv(body: GRVIn, user=Depends(get_current_user)):
+    external_source_id = (body.google_sheets_source_id or "").strip()
+    if external_source_id:
+        existing_import = await db.grvs.find_one(
+            {"google_sheets_source_id": external_source_id}, {"_id": 0},
+        )
+        if existing_import:
+            return existing_import
     _validate_grv_date(body.received_date)
     source_intercompany_invoice_id = (body.source_intercompany_invoice_id or "").strip()
     source_intercompany_category = (body.source_intercompany_category or "").strip()
@@ -16865,6 +18077,7 @@ async def create_grv(body: GRVIn, user=Depends(get_current_user)):
         "source_intercompany_category": source_intercompany_category,
         "freight_cost": body.freight_cost,
         "status": "draft",
+        **({"google_sheets_source_id": external_source_id} if external_source_id else {}),
         "created_by": user["email"],
         "edited_by": user["email"],
         "audit": [{"action": "created", "by": user["email"], "at": now_iso()}],
@@ -16873,7 +18086,17 @@ async def create_grv(body: GRVIn, user=Depends(get_current_user)):
         record.update(recalculate_grv_totals(record))
     except (InvalidOperation, OverflowError, TypeError, ValueError) as error:
         raise HTTPException(400, str(error)) from error
-    created = await insert("grvs", record)
+    try:
+        created = await insert("grvs", record)
+    except DuplicateKeyError:
+        if not external_source_id:
+            raise
+        existing_import = await db.grvs.find_one(
+            {"google_sheets_source_id": external_source_id}, {"_id": 0},
+        )
+        if not existing_import:
+            raise
+        return existing_import
     await log_audit("grv", created["id"], "created", user, after=created)
     await emit_workflow_event("grv.created", {
         **created, "item_count": len(created.get("items", [])),
@@ -22859,6 +24082,11 @@ async def seed():
     for coll, keys, kw in (("payments", "idempotency_key", {"unique": True, "sparse": True}),
                            ("stock_movements", "dedupe_key", {"unique": True, "sparse": True}),
                            ("expenses", "source_key", {"unique": True, "sparse": True}),
+                           ("invoices", [("google_sheets_spreadsheet_id", 1), ("google_sheets_source_row_id", 1)], {"unique": True, "sparse": True}),
+                           ("payments", [("google_sheets_spreadsheet_id", 1), ("google_sheets_source_row_id", 1)], {"unique": True, "sparse": True}),
+                           ("expenses", [("google_sheets_spreadsheet_id", 1), ("google_sheets_source_row_id", 1)], {"unique": True, "sparse": True}),
+                           ("grvs", "google_sheets_source_id", {"unique": True, "sparse": True}),
+                           ("grvs", [("google_sheets_spreadsheet_id", 1), ("google_sheets_source_row_id", 1)], {"unique": True, "sparse": True}),
                            ("monthly_business_purchase_occurrences", "source_key", {"unique": True}),
                            ("attendance", [("employee_id", 1), ("date", 1)], {"unique": True}),
                            ("piece_production", [("employee_id", 1), ("date", 1)], {"unique": True}),

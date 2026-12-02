@@ -3,12 +3,13 @@ import { toast } from "sonner";
 import { api, apiError } from "@/lib/api";
 import { fmtMoney, fmtDateTime } from "@/lib/format";
 import { Card, Btn, Input, Select, Badge, Modal, PageHeader } from "@/components/common";
-import { Building2, Receipt, Tag, Truck, Save, Pencil, Plus, ShieldCheck, Users, MapPin, Trash2, UserPlus, CirclePause, CirclePlay, KeyRound, Database, RotateCcw, Search, X, Printer } from "lucide-react";
+import { Building2, Receipt, Tag, Truck, Save, Pencil, Plus, ShieldCheck, Users, MapPin, Trash2, UserPlus, CirclePause, CirclePlay, KeyRound, Database, RotateCcw, Search, X, Printer, FileSpreadsheet } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
 import { usesFreeformInvoiceItems, usesUnifiedPriceList } from "@/lib/company";
 import shop2shopQr from "@/assets/shop2shop-n29rxh.png";
 
 const PrintTemplatesDesigner = lazy(() => import("@/pages/PrintTemplatesDesigner"));
+const GoogleSheetsIntegration = lazy(() => import("@/pages/GoogleSheetsIntegration"));
 
 const TABS = [
   { k: "company", l: "Company", icon: Building2 },
@@ -20,6 +21,7 @@ const TABS = [
   { k: "profiles", l: "Credentials", icon: KeyRound },
   { k: "print-templates", l: "Print Templates", icon: Printer },
   { k: "backups", l: "Backups", icon: Database },
+  { k: "google-sheets", l: "GOOGLE SHEETS INTEGRATION", icon: FileSpreadsheet },
 ];
 
 function AccessTab({ users, companies, loading, currentUserId, isPrimaryOwner, onRoleChange, onStatusChange, onRemove, onCreate, onMakeOwner }) {
@@ -360,10 +362,15 @@ export default function Settings() {
     && (item.k !== "print-templates" || (user?.is_primary_owner && user?.is_owner && !user?.is_worker))
     && (item.k !== "access" || user?.is_owner)
     && (item.k !== "backups" || user?.is_primary_owner)
+    && (item.k !== "google-sheets" || (
+      user?.company_id === "superiqfoam"
+      && (user?.is_owner || user?.is_company_owner)
+      && !user?.is_worker
+    ))
   );
   useEffect(() => {
     if (!visibleTabs.some((item) => item.k === tab)) setTab(visibleTabs[0]?.k || "company");
-  }, [tab, canManageCompanySettings, freeformInvoiceItems, user?.is_admin, user?.is_owner, user?.is_primary_owner]);
+  }, [tab, canManageCompanySettings, freeformInvoiceItems, user?.company_id, user?.is_admin, user?.is_owner, user?.is_company_owner, user?.is_primary_owner]);
   useEffect(() => {
     let active = true;
     setS(null);
@@ -906,6 +913,13 @@ useEffect(() => {
             )}
           </Card>
         </div>
+      )}
+
+      {tab === "google-sheets" && user?.company_id === "superiqfoam"
+        && (user?.is_owner || user?.is_company_owner) && !user?.is_worker && (
+        <Suspense fallback={<p className="text-sm text-slate-500" role="status">Loading Google Sheets integration...</p>}>
+          <GoogleSheetsIntegration />
+        </Suspense>
       )}
 
       {tab === "profiles" && canManageCompanySettings && (
