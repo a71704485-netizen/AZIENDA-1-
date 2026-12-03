@@ -1,4 +1,4 @@
-export const drawStockRangeReportPdf = (pdf, sections, { blank, getQuantity }) => {
+export const drawStockRangeReportPdf = (pdf, sections, { blank, getQuantity, zoneValues }) => {
   const pageWidth = 297;
   const margin = 10;
   const gap = 6;
@@ -72,10 +72,37 @@ export const drawStockRangeReportPdf = (pdf, sections, { blank, getQuantity }) =
       currentY += rowHeight;
     });
   };
+  const drawZoneValues = () => {
+    if (blank || !zoneValues) return;
+    const y = 46;
+    const height = 13;
+    const cardGap = 6;
+    const cardWidth = (pageWidth - margin * 2 - cardGap) / 2;
+    [1, 2].forEach((zone, index) => {
+      const value = zoneValues[zone];
+      if (!value) return;
+      const x = margin + index * (cardWidth + cardGap);
+      pdf.setFillColor(241, 245, 249);
+      pdf.setDrawColor(148, 163, 184);
+      pdf.rect(x, y, cardWidth, height, "FD");
+      pdf.setTextColor(15, 23, 42);
+      pdf.setFont("helvetica", "bold");
+      pdf.setFontSize(9);
+      pdf.text(`ZONE ${zone} VALUE`, x + 3, y + 4.5);
+      pdf.setFontSize(14);
+      pdf.text(String(value.total), x + cardWidth - 3, y + 9.5, { align: "right" });
+      if (value.unpriced > 0) {
+        pdf.setFontSize(6);
+        pdf.setTextColor(180, 83, 9);
+        pdf.text(`${value.unpriced} item(s) without confirmed price excluded`, x + 3, y + 11.5);
+      }
+    });
+  };
   const sectionsByTitle = new Map(sections.map((section) => [section.title, section]));
   drawHeader(1);
-  drawSection(sectionsByTitle.get("MIX-COLOR RANGE"), margin, 46, columnWidth);
-  drawSection(sectionsByTitle.get("RIBBON RANGE"), margin + columnWidth + gap, 46, columnWidth);
+  drawZoneValues();
+  drawSection(sectionsByTitle.get("MIX-COLOR RANGE"), margin, 62, columnWidth);
+  drawSection(sectionsByTitle.get("RIBBON RANGE"), margin + columnWidth + gap, 62, columnWidth);
 
   pdf.addPage("a4", "landscape");
   drawHeader(2);

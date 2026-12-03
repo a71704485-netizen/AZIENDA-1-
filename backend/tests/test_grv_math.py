@@ -6,6 +6,7 @@ from grv_math import (
     aggregate_accepted_stock_lines,
     grv_confirmation_status,
     recalculate_grv_totals,
+    raw_material_line_total_value,
     validate_grv_line_quantities,
 )
 
@@ -127,6 +128,66 @@ def test_kgr_always_uses_container_capacity_even_for_legacy_per_container_basis(
 
     assert result["total_quantity"] == 16800
     assert result["total_value"] == 624120
+
+
+@pytest.mark.parametrize("unit", ["kg", "KGR", "L", "pcs"])
+def test_non_chemical_raw_material_value_uses_accepted_quantity_and_purchase_unit(unit):
+    line = {
+        "accepted_quantity": 20,
+        "size": "20",
+        "container_count": 20,
+        "container_capacity": 20,
+        "unit": unit,
+        "unit_cost": 1050,
+    }
+
+    assert raw_material_line_total_value(line) == 21000
+    result = recalculate_grv_totals({
+        "purpose": "raw_material",
+        "is_chemical": False,
+        "items": [{**line, "total_value": 420000}],
+        "total_including_vat": 500000,
+    })
+    assert result["items"][0]["total_value"] == 21000
+
+
+def test_raw_material_value_rounds_to_cents_without_changing_quantity_or_unit_cost():
+    line = {
+        "accepted_quantity": 3,
+        "actual_received_quantity": 4,
+        "size": "20",
+        "unit": "pcs",
+        "unit_cost": 0.335,
+    }
+
+    assert raw_material_line_total_value(line) == 1.01
+    result = recalculate_grv_totals({
+        "purpose": "raw_material",
+        "items": [{**line, "total_value": 1.02}],
+    })
+    saved = result["items"][0]
+    assert saved["total_value"] == 1.01
+    assert saved["actual_received_quantity"] == 4
+    assert saved["accepted_quantity"] == 3
+    assert saved["unit_cost"] == 0.335
+
+
+def test_chemical_grv_value_keeps_existing_kgr_capacity_calculation():
+    result = recalculate_grv_totals({
+        "purpose": "raw_material",
+        "is_chemical": True,
+        "items": [{
+            "accepted_quantity": 20,
+            "container_count": 20,
+            "container_capacity": 20,
+            "unit": "KGR",
+            "price_basis": "per_container",
+            "unit_cost": 1050,
+            "total_value": 21000,
+        }],
+    })
+
+    assert result["items"][0]["total_value"] == 420000
 
 
 def test_legacy_grv_recalculation_uses_container_size_freight_and_vat():

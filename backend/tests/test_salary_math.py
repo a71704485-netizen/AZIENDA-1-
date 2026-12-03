@@ -559,7 +559,40 @@ def test_monthly_fixed_salary_can_be_explicitly_included_in_a_weekly_report(monk
 
 def test_salary_payroll_keys_are_unique_by_week_or_calendar_month():
     assert server.salary_payroll_key("weekly", "2026-11-02", "2026-11-07") == "weekly:2026-11-02"
+    assert server.salary_payroll_key("weekly", "2026-11-30", "2026-12-05") == "weekly:2026-11-30"
     assert server.salary_payroll_key("monthly", "2026-11-01", "2026-11-30") == "monthly:2026-11"
+
+
+def test_empty_cross_month_week_still_returns_salary_rows_and_queries_inclusive_dates(monkeypatch):
+    employee = {
+        "id": "employee-empty-week",
+        "name": "Worker One",
+        "weekly_salary": 600,
+    }
+    records = {
+        "employees": [employee],
+        "attendance": [],
+        "piece_production": [],
+        "salary_advances": [],
+        "salary_cuts": [],
+    }
+    queries = {}
+
+    async def fake_listall(collection, flt=None, *_args, **_kwargs):
+        queries[collection] = flt
+        return records[collection]
+
+    monkeypatch.setattr(server, "listall", fake_listall)
+
+    report = asyncio.run(server.salary_report("2026-11-30", "2026-12-05"))
+
+    assert report["start_date"] == "2026-11-30"
+    assert report["end_date"] == "2026-12-05"
+    assert queries["attendance"] == {
+        "date": {"$gte": "2026-11-30", "$lte": "2026-12-05"},
+    }
+    assert report["employees"][0]["employee_id"] == employee["id"]
+    assert report["employees"][0]["days"] == []
 
 
 def test_monthly_fixed_employee_names_cannot_be_paid_in_two_weekly_periods():

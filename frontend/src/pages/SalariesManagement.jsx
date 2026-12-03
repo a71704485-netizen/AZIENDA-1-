@@ -12,7 +12,7 @@ import {
   payrollPaymentSummary,
   sumPayrollRows,
 } from "@/lib/salaryReportMath.mjs";
-import { monthSalaryWeeks } from "@/lib/salaryPeriodMath.mjs";
+import { adjacentSalaryWeek, monthSalaryWeeks } from "@/lib/salaryPeriodMath.mjs";
 import { Badge, Btn, Card, Empty, Input, Modal, Select } from "@/components/common";
 import { useAuth } from "@/context/AuthContext";
 
@@ -88,7 +88,7 @@ const payrollConfigFromEmployee = (employee) => ({
   piecework_formula: employee?.piecework_formula || "",
 });
 const employeeDepartment = (employee) => employee?.department || (employee?.is_general_worker ? "General Worker" : "Other");
-const excelAttendanceValues = (employee, period) => Array.from({ length: 7 }, (_, index) => {
+const excelAttendanceValues = (employee, period) => Array.from({ length: 6 }, (_, index) => {
   const date = addDays(period.start, index);
   if (isPieceworkTailor(employee)) {
     const pieceDay = (employee.piece_days || []).find((day) => day.date === date);
@@ -223,18 +223,10 @@ function PayrollEmployeeCard({
           <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">Salary this period</p>
           <p className="mt-1 font-mono text-sm font-semibold tabular-nums text-slate-700 sm:text-base">{fmtMoney(grossCents / 100)}</p>
         </div>
-        {!monthly && !showPieces && <div>
-          <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">Fixed weekly salary</p>
-          <p className="mt-1 font-mono text-sm font-semibold tabular-nums text-slate-700 sm:text-base">{fmtMoney(Number(employee.fixed_weekly_salary || employee.weekly_salary || 0))}</p>
-        </div>}
-        {!monthly && !showPieces && <div>
-          <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">Normal salary</p>
-          <p className="mt-1 font-mono text-sm font-semibold tabular-nums text-slate-700 sm:text-base">{fmtMoney(Number(employee.normal_salary || 0))}</p>
-        </div>}
         <div>
           <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">Days attended</p>
           <p className="mt-1 text-sm font-semibold tabular-nums text-slate-700 sm:text-base">
-            {showPieces ? `${employee.piece_days?.length || 0} days` : `${employee.total_days_worked ?? ((employee.present_days || 0) + (employee.half_days || 0) * 0.5)} total days · ${employee.present_days || 0} full · ${employee.half_days || 0} half`} · {Number(employee.overtime_hours || 0).toLocaleString("en-ZA", { maximumFractionDigits: 2 })} {Number(employee.overtime_hours || 0) === 1 ? "hour" : "hours"} overtime
+            {showPieces ? `${employee.piece_days?.length || 0} days` : `${employee.present_days || 0} full · ${employee.half_days || 0} half`} · {Number(employee.overtime_hours || 0).toLocaleString("en-ZA", { maximumFractionDigits: 2 })} {Number(employee.overtime_hours || 0) === 1 ? "hour" : "hours"} overtime
           </p>
         </div>
         <div>
@@ -249,17 +241,6 @@ function PayrollEmployeeCard({
           <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">Take-home salary</p>
           <p className="mt-1 font-mono text-sm font-bold tabular-nums text-slate-950 sm:text-base">{fmtMoney(netCents / 100)}</p>
         </div>
-        {!monthly && !showPieces && <div>
-          <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">Overtime</p>
-          <p className="mt-1 text-sm font-semibold tabular-nums text-slate-700 sm:text-base">
-            {Number(employee.overtime_hours || 0).toLocaleString("en-ZA", { maximumFractionDigits: 2 })} h · R21/h
-          </p>
-          <p className="mt-1 font-mono text-xs text-slate-500">Payment {fmtMoney(Number(employee.overtime_pay || 0))}</p>
-        </div>}
-        {!monthly && !showPieces && <div>
-          <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">Final salary</p>
-          <p className="mt-1 font-mono text-sm font-bold tabular-nums text-slate-950 sm:text-base">{fmtMoney(Number(employee.gross_salary || 0))}</p>
-        </div>}
       </div>
 
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
@@ -433,25 +414,20 @@ export default function SalariesManagement() {
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [calendarMonth, setCalendarMonth] = useState(() => today().slice(0, 7));
   const [filtersOpen, setFiltersOpen] = useState(false);
-  const [ribbonReportMode, setRibbonReportMode] = useState("week");
-  const [ribbonDate, setRibbonDate] = useState(today());
-  const [ribbonCustomStart, setRibbonCustomStart] = useState(() => mondayOf(today()));
-  const [ribbonCustomEnd, setRibbonCustomEnd] = useState(() => addDays(mondayOf(today()), 5));
-  const [ribbonReport, setRibbonReport] = useState(null);
-  const [ribbonDrafts, setRibbonDrafts] = useState({});
-  const [ribbonSaving, setRibbonSaving] = useState({});
-  const [currentBalances, setCurrentBalances] = useState(null);
-  const [currentBalancesOpen, setCurrentBalancesOpen] = useState(false);
-  const [currentBalancesLoading, setCurrentBalancesLoading] = useState(false);
-  const [currentBalancesRefreshedAt, setCurrentBalancesRefreshedAt] = useState("");
 
   const monthWeeks = useMemo(() => monthSalaryWeeks(monthValue), [monthValue]);
   const period = useMemo(() => {
     if (periodType === "monthly") return monthRange(monthValue);
     const selectedMonthWeek = monthWeeks[monthWeekIndex];
-    return selectedMonthWeek ? selectedMonthWeek : weekRange(weekStart);
+    return selectedMonthWeek || weekRange(weekStart);
   }, [periodType, monthValue, monthWeekIndex, monthWeeks, weekStart]);
   const payrollKey = period ? periodKey(periodType, period.start) : "";
+  const navigateWeeklyPeriod = (direction) => {
+    const next = adjacentSalaryWeek(monthValue, period?.start || weekStart, direction);
+    if (!next) return;
+    setMonthValue(next.month);
+    setMonthWeekIndex(next.index);
+  };
   useEffect(() => {
     if (periodType === "weekly" && monthWeeks[monthWeekIndex]) {
       setWeekStart(monthWeeks[monthWeekIndex].start);
@@ -459,7 +435,6 @@ export default function SalariesManagement() {
   }, [periodType, monthWeekIndex, monthWeeks]);
   const weeklySplitView = false;
   const calendarGrid = useMemo(() => calendarDays(calendarMonth), [calendarMonth]);
-  const selectedSunday = addDays(weekStart, 6);
   const selectedMonthWeekNumber = periodType === "weekly" ? monthWeekIndex + 1 : 0;
   const selectedWeekNumber = selectedMonthWeekNumber || isoWeek(weekStart);
   const selectedWeekYear = isoWeekYear(weekStart);
@@ -545,14 +520,6 @@ export default function SalariesManagement() {
     }
   };
 
-  const reRecalculateWages = async () => {
-    if (!period) return;
-    const refreshed = await reload({ showLoading: true, resetExpanded: false });
-    if (refreshed) {
-      toast.success("Fixed weekly wages recalculated using 6 worked days and R21 overtime per hour.");
-    }
-  };
-
   useEffect(() => {
     let active = true;
     if (!period) {
@@ -635,35 +602,6 @@ export default function SalariesManagement() {
     return () => { active = false; };
   }, [period?.start, period?.end, periodType, user?.company_id, isSuperIqFoam]);
 
-  const ribbonPeriod = useMemo(() => {
-    if (ribbonReportMode === "day") return { start: ribbonDate, end: ribbonDate };
-    if (ribbonReportMode === "month") return monthRange(ribbonDate.slice(0, 7));
-    if (ribbonReportMode === "custom") {
-      if (ribbonCustomEnd >= ribbonCustomStart) return { start: ribbonCustomStart, end: ribbonCustomEnd };
-      return null;
-    }
-    const weekStart = mondayOf(ribbonDate);
-    return { start: weekStart, end: addDays(weekStart, 5) };
-  }, [ribbonReportMode, ribbonDate, ribbonCustomStart, ribbonCustomEnd]);
-
-  useEffect(() => {
-    if (view !== "ribbon" || !ribbonPeriod) return;
-    let active = true;
-    api.getUncached("/salaries", {
-      start_date: ribbonPeriod.start,
-      end_date: ribbonPeriod.end,
-      include_monthly_salaries: false,
-    }).then((nextReport) => {
-      if (active) setRibbonReport(nextReport);
-      if (active) setRibbonDrafts(Object.fromEntries((nextReport?.employees || [])
-        .filter(isPieceworkTailor)
-        .map((employee) => [employee.employee_id, String((employee.piece_days || []).find((day) => day.date === ribbonDate)?.pieces ?? "")])));
-    }).catch((error) => {
-      if (active) toast.error(apiError(error));
-    });
-    return () => { active = false; };
-  }, [view, ribbonPeriod, ribbonDate, user?.company_id]);
-
   useEffect(() => {
     if (view !== "history" || (historyLoaded && historyCompanyId === user?.company_id)) return;
     let active = true;
@@ -680,31 +618,6 @@ export default function SalariesManagement() {
       .finally(() => { if (active) setHistoryLoading(false); });
     return () => { active = false; };
   }, [view, historyLoaded, historyCompanyId, user?.company_id]);
-
-  const refreshAllCurrentBalances = async () => {
-    if (currentBalancesLoading) return;
-    setCurrentBalancesLoading(true);
-    try {
-      // Reuse the existing salary report calculation. Its "balance" field
-      // is the cumulative outstanding total (all advances minus all cuts).
-      const currentDate = today();
-      const currentWeekStart = mondayOf(currentDate);
-      const currentWeekEnd = addDays(currentWeekStart, 5);
-      const result = await api.getUncached("/salaries", {
-        start_date: currentWeekStart,
-        end_date: currentWeekEnd,
-        include_monthly_salaries: true,
-      });
-      setCurrentBalances(result?.employees || []);
-      setCurrentBalancesRefreshedAt(new Date().toLocaleString());
-      setCurrentBalancesOpen(true);
-      toast.success("All current employee balances refreshed.");
-    } catch (error) {
-      toast.error("Could not refresh all current balances: " + apiError(error));
-    } finally {
-      setCurrentBalancesLoading(false);
-    }
-  };
 
   const paymentByEmployee = useMemo(() => Object.fromEntries(
     (report?.employees || []).map((employee) => {
@@ -743,13 +656,7 @@ export default function SalariesManagement() {
   const reportRows = rows.filter((row) => row.included);
   const totals = sumPayrollRows(reportRows);
   const includedPaidRows = reportRows.filter((row) => row.payment);
-  const paidCents = isSuperIqFoam && periodType === "weekly"
-    ? Number(weeklyPlan?.total_paid_cents || 0)
-    : includedPaidRows.reduce((sum, row) => sum + cents(row.payment.net_amount), 0);
-  const weeklyPaymentByEmployee = useMemo(() => Object.fromEntries(
-    [...(weeklyPlan?.friday?.employees || []), ...(weeklyPlan?.saturday?.employees || [])]
-      .map((employee) => [employee.employee_id, employee]),
-  ), [weeklyPlan]);
+  const paidCents = includedPaidRows.reduce((sum, row) => sum + cents(row.payment.net_amount), 0);
   const paidGrossCents = includedPaidRows.reduce((sum, row) => sum + cents(row.payment.gross_amount), 0);
   const departments = [...new Set(rows.map(({ employee }) => salaryDepartment(employee)))]
     .sort((a, b) => a.localeCompare(b));
@@ -883,25 +790,14 @@ export default function SalariesManagement() {
     }
   };
 
-  const saveTableOvertime = async (employee, hoursValue, rateValue) => {
-    const overtimeHours = Number(hoursValue);
+  const saveTableOvertime = async (employee, _hoursValue, rateValue) => {
     const overtimeRate = Number(rateValue);
-    if (!Number.isFinite(overtimeHours) || overtimeHours < 0 || overtimeHours > 168) {
-      return toast.error("Overtime hours must be between 0 and 168.");
-    }
     if (!Number.isFinite(overtimeRate) || overtimeRate < 0) return toast.error("Overtime rate must be zero or greater.");
-    if (!period) return toast.error("Choose a valid pay period first.");
     setSavingIds((current) => ({ ...current, [employee.employee_id]: true }));
     try {
-      await api.put("/salaries/weekly-overtime", {
-        employee_id: employee.employee_id,
-        period_start: period.start,
-        period_end: period.end,
-        overtime_hours: overtimeHours,
-        overtime_rate: overtimeRate,
-      });
+      await api.put("/salaries/rates/" + employee.employee_id, { overtime_rate: overtimeRate });
       await reload({ showLoading: false, resetExpanded: false });
-      toast.success("Overtime hours and rate saved.");
+      toast.success("Overtime rate saved.");
     } catch (error) {
       toast.error(apiError(error));
     } finally {
@@ -929,28 +825,6 @@ export default function SalariesManagement() {
       toast.error(apiError(error));
     } finally {
       setSavingIds((current) => ({ ...current, [employee.employee_id]: false }));
-    }
-  };
-
-  const saveRibbonProduction = async (employee, date, value) => {
-    const pieces = Number(value);
-    if (!Number.isInteger(pieces) || pieces < 0) return toast.error("Pieces must be a whole number of zero or more.");
-    setRibbonSaving((current) => ({ ...current, [employee.employee_id]: true }));
-    try {
-      await api.post("/piece-production", { employee_id: employee.employee_id, date, pieces });
-      toast.success(`Production saved for ${employee.name}`);
-      setRibbonDrafts((current) => ({ ...current, [employee.employee_id]: String(pieces) }));
-      const nextReport = await api.getUncached("/salaries", {
-        start_date: ribbonPeriod.start,
-        end_date: ribbonPeriod.end,
-        include_monthly_salaries: false,
-      });
-      setRibbonReport(nextReport);
-      await reload({ showLoading: false, resetExpanded: false });
-    } catch (error) {
-      toast.error(apiError(error));
-    } finally {
-      setRibbonSaving((current) => ({ ...current, [employee.employee_id]: false }));
     }
   };
 
@@ -1049,27 +923,11 @@ export default function SalariesManagement() {
   const saveAdvance = async () => {
     if (!advanceModal || !(Number(advanceModal.amount) > 0)) return toast.error("Enter an amount greater than zero.");
     try {
-      const savedAdvance = await api.post("/salaries/advances", {
+      await api.post("/salaries/advances", {
         ...advanceModal,
         amount: Number(advanceModal.amount),
       });
-      // Update the live balance cell immediately from the server-confirmed
-      // outstanding balance; the period opening/remaining balances stay intact.
-      if (Number.isFinite(Number(savedAdvance?.balance))) {
-        setReport((current) => current ? ({
-          ...current,
-          employees: (current.employees || []).map((employee) =>
-            employee.employee_id === advanceModal.employee_id
-              ? {
-                  ...employee,
-                  balance: Number(savedAdvance.balance),
-                  available_balance: Number(savedAdvance.available_balance ?? savedAdvance.balance),
-                }
-              : employee
-          ),
-        }) : current);
-      }
-      toast.success("Borrowed balance added. Current balance updated immediately.");
+      toast.success("Borrowed balance added. Previous paid payrolls were not changed.");
       setAdvanceModal(null);
       const reloaded = await reload({ showLoading: false, resetExpanded: false });
       updateBalanceHistoryModal(reloaded?.report, advanceModal.employee_id);
@@ -1345,10 +1203,8 @@ export default function SalariesManagement() {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Btn variant={view === "payroll" ? "primary" : "outline"} className="rounded-xl" onClick={() => setView("payroll")} data-testid="salary-view-payroll"><Wallet size={15} /> Payroll</Btn>
-          <Btn variant={view === "ribbon" ? "primary" : "outline"} className="rounded-xl" onClick={() => setView("ribbon")} data-testid="salary-view-ribbon"><Wallet size={15} /> Ribbon piecework</Btn>
           <Btn variant={view === "history" ? "primary" : "outline"} className="rounded-xl" onClick={() => setView("history")} data-testid="salary-view-history"><History size={15} /> Payment history</Btn>
-          {view === "payroll" && <Btn variant="outline" className="rounded-xl" disabled={currentBalancesLoading} onClick={refreshAllCurrentBalances} data-testid="salary-refresh-all-current-balances"><History size={15} /> {currentBalancesLoading ? "Refreshing balances..." : "Refresh all current balances"}</Btn>}
-          {view === "payroll" && <Btn variant="outline" className="rounded-xl" disabled={loading || !report} onClick={reRecalculateWages} data-testid="salary-re-recalculate-wages"><History size={15} /> Re-recalculate wages</Btn>}
+          {view === "payroll" && <Btn variant="outline" className="rounded-xl" disabled={loading || !report} onClick={reload} data-testid="salary-refresh"><History size={15} /> Recalculate</Btn>}
           {view === "payroll" && <Btn className="rounded-xl bg-slate-950 text-white hover:bg-slate-800" disabled={loading || !report || !reportRows.length} onClick={downloadReport} data-testid="salary-download-report"><Download size={15} /> Download report</Btn>}
         </div>
       </div>
@@ -1371,9 +1227,7 @@ export default function SalariesManagement() {
             <button
               type="button"
               onClick={() => periodType === "weekly"
-                ? monthWeekIndex > 0
-                  ? setMonthWeekIndex((current) => current - 1)
-                  : (() => { const month = shiftMonth(monthValue, -1); setMonthValue(month); setMonthWeekIndex(Math.max(0, monthSalaryWeeks(month).length - 1)); })()
+                ? navigateWeeklyPeriod(-1)
                 : setMonthValue(shiftMonth(monthValue, -1))}
               aria-label={periodType === "weekly" ? "Previous week" : "Previous month"}
               className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 text-slate-600 transition-colors hover:border-[#cbe7db] hover:bg-[#f1faf6] hover:text-[#286a56]"
@@ -1385,15 +1239,13 @@ export default function SalariesManagement() {
                   : displayMonth(monthValue)}
               </p>
               <p className="mt-1 text-xs font-medium text-slate-500">
-                {periodType === "weekly" ? `Settimana ${selectedMonthWeekNumber} di ${displayMonth(monthValue)} · ${monthWeeks.length} settimane nel mese` : "Full calendar month"}
+                {periodType === "weekly" ? `Settimana ${selectedMonthWeekNumber} di ${displayMonth(monthValue)} · Payroll runs Monday–Saturday` : "Full calendar month"}
               </p>
             </div>
             <button
               type="button"
               onClick={() => periodType === "weekly"
-                ? monthWeekIndex < monthWeeks.length - 1
-                  ? setMonthWeekIndex((current) => current + 1)
-                  : (() => { const month = shiftMonth(monthValue, 1); setMonthValue(month); setMonthWeekIndex(0); })()
+                ? navigateWeeklyPeriod(1)
                 : setMonthValue(shiftMonth(monthValue, 1))}
               aria-label={periodType === "weekly" ? "Next week" : "Next month"}
               className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 text-slate-600 transition-colors hover:border-[#cbe7db] hover:bg-[#f1faf6] hover:text-[#286a56]"
@@ -1452,10 +1304,9 @@ export default function SalariesManagement() {
             >Settimana {index + 1}</button>)}
           </div>}
 
-          {periodType === "weekly" && <div className="mt-3 grid grid-cols-7 gap-1.5 sm:mt-4 sm:gap-2" aria-label="Selected week days">
-            {period && Array.from({ length: 7 }, (_, index) => {
-              const date = addDays(period.start, index);
-              if (date > period.end) return null;
+          {periodType === "weekly" && <div className="mt-3 grid grid-cols-6 gap-1.5 sm:mt-4 sm:gap-2" aria-label="Selected week days">
+            {Array.from({ length: 6 }, (_, index) => {
+              const date = addDays(weekStart, index);
               return <button type="button" key={date} onClick={() => { setCalendarMonth(date.slice(0, 7)); setCalendarOpen(true); }} className="min-w-0 rounded-xl bg-[#eff8f3] px-1 py-2 text-center transition-colors hover:bg-[#dff2e9] sm:px-2 sm:py-2.5" data-testid={"salary-week-day-" + date}>
                 <span className="block text-[9px] font-semibold uppercase tracking-wide text-[#6b8f80] sm:text-[10px]">{displayDate(date, { weekday: "short" })}</span>
                 <span className="mt-0.5 block text-xs font-semibold tabular-nums text-[#315d4c] sm:text-sm">{Number(date.slice(-2))}</span>
@@ -1489,7 +1340,7 @@ export default function SalariesManagement() {
                   <th className="w-20 border border-slate-400 px-2 py-2">TOTAL</th>
                   <th className="w-20 border border-slate-400 px-2 py-2">BALANCE CUT</th>
                   <th className="w-24 border border-slate-400 px-2 py-2">FINAL PAYMENT MADE</th>
-                  {["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"].map((day) => <th key={day} className="w-16 border border-slate-400 px-2 py-2">{day}</th>)}
+                  {["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"].map((day) => <th key={day} className="w-16 border border-slate-400 px-2 py-2">{day}</th>)}
                 </tr>
               </thead>
               <tbody>
@@ -1516,17 +1367,11 @@ export default function SalariesManagement() {
                         aria-label={`Salary for ${employee.name}`}
                       />
                     </td>
-                    <td className="border border-slate-300 px-1 py-1 font-mono">
-                      <input
-                        type="number" min="0" max="168" step="0.25"
-                        value={tableDrafts[employee.employee_id + ":overtime_hours"] ?? (employee.days || []).reduce((sum, day) => sum + Number(day.salary_overtime_override ?? day.overtime_hours ?? 0), 0)}
-                        onChange={(event) => setTableDrafts((current) => ({ ...current, [employee.employee_id + ":overtime_hours"]: event.target.value }))}
-                        onBlur={(event) => saveTableOvertime(employee, event.target.value, tableDrafts[employee.employee_id + ":overtime_rate"] ?? (employee.overtime_rate ?? 21))}
-                        disabled={!!row.payment || !!savingIds[employee.employee_id]}
-                        className="w-16 bg-transparent px-1 text-center outline-none"
-                        aria-label={`Overtime hours for ${employee.name}`}
-                        title="Edit weekly overtime hours"
-                      />
+                    <td className="border border-slate-300 px-1 py-1 bg-[#f4f8f5] font-mono text-slate-700" title="Calculated automatically from Attendance">
+                      <span className="block px-1 py-1 text-center" aria-label={`Automatic overtime hours for ${employee.name}: ${automaticOvertimeHours}`}>
+                        {automaticOvertimeHours}
+                      </span>
+                      <span className="block text-[8px] font-bold uppercase text-[#34725c]">AUTO</span>
                     </td>
                     <td className="border border-slate-300 px-1 py-1 font-mono">
                       <input
@@ -1545,7 +1390,7 @@ export default function SalariesManagement() {
                         onClick={() => setAdvanceModal({ employee_id: employee.employee_id, employee_name: employee.name, amount: "", date: today(), notes: "" })}
                         className="w-full px-1 py-1 text-center text-[#2633a0] hover:underline"
                         title="Add balance"
-                      >{employee.balance || 0}</button>
+                      >{employee.balance_before_period || 0}</button>
                     </td>
                     <td className="border border-slate-300 px-2 py-1 font-mono">{employee.worked_hours || 0}</td>
                     <td className="border border-slate-300 px-2 py-1 font-mono">{Number(employee.present_days || 0) + Number(employee.half_days || 0) * 0.5}</td>
@@ -1562,39 +1407,31 @@ export default function SalariesManagement() {
                       />
                     </td>
                     <td className="border border-slate-300 px-1 py-1 font-mono font-bold">
-                      {isSuperIqFoam && periodType === "weekly"
-                        ? <div className="space-y-1">
-                            <div>{fmtMoney(Number(weeklyPaymentByEmployee[employee.employee_id]?.paid_cents || 0) / 100)}</div>
-                            {Number(weeklyPaymentByEmployee[employee.employee_id]?.paid_cents || 0) > 0
-                              ? <button type="button" disabled className="w-full rounded bg-emerald-100 px-2 py-1 text-[10px] font-bold text-emerald-800 cursor-not-allowed">PAID</button>
-                              : <button
-                                  type="button"
-                                  onClick={() => {
-                                    const dueCents = Number(weeklyPaymentByEmployee[employee.employee_id]?.due_cents ?? cents(employee.net_salary));
-                                    setWeeklyPaymentModal({
-                                      employee: {
-                                        employee_id: employee.employee_id,
-                                        employee_name: employee.name,
-                                        due_cents: dueCents,
-                                        remaining_cents: dueCents,
-                                      },
-                                      paymentDate: period.start ? addDays(period.start, 5) : today(),
-                                      amount: String(dueCents / 100),
-                                      notes: "",
-                                    });
-                                  }}
-                                  disabled={!!savingIds[employee.employee_id] || Number(employee.net_salary || 0) <= 0}
-                                  className="w-full rounded bg-slate-950 px-2 py-1 text-[10px] font-bold text-white disabled:cursor-not-allowed disabled:opacity-40"
-                                >PAY</button>}
-                          </div>
-                        : row.payment
-                          ? fmtMoney(row.payment.net_amount)
-                          : <button
-                              type="button"
-                              onClick={() => markPaid(row)}
-                              disabled={!!savingIds[employee.employee_id] || Number(employee.net_salary || 0) <= 0}
-                              className="w-full rounded bg-slate-950 px-2 py-1 text-[10px] font-bold text-white disabled:cursor-not-allowed disabled:opacity-40"
-                            >PAY</button>}
+                      {row.payment
+                        ? fmtMoney(row.payment.net_amount)
+                        : <button
+                            type="button"
+                            onClick={() => {
+                              if (isSuperIqFoam) {
+                                const dueCents = cents(employee.net_salary) * 1;
+                                setWeeklyPaymentModal({
+                                  employee: {
+                                    employee_id: employee.employee_id,
+                                    employee_name: employee.name,
+                                    due_cents: dueCents,
+                                    remaining_cents: dueCents,
+                                  },
+                                  paymentDate: period.start ? addDays(period.start, 5) : today(),
+                                  amount: String(dueCents / 100),
+                                  notes: "",
+                                });
+                              } else {
+                                markPaid(row);
+                              }
+                            }}
+                            disabled={!!savingIds[employee.employee_id] || Number(employee.net_salary || 0) <= 0}
+                            className="w-full rounded bg-slate-950 px-2 py-1 text-[10px] font-bold text-white disabled:cursor-not-allowed disabled:opacity-40"
+                          >PAY</button>}
                     </td>
                     {values.map((value, dayIndex) => {
                       const date = addDays(period.start, dayIndex);
@@ -1637,7 +1474,7 @@ export default function SalariesManagement() {
                   <td className="border border-slate-300 px-2 py-2 font-mono">{fmtMoney(rows.reduce((sum, row) => sum + cents(row.employee.weekly_salary || row.employee.monthly_salary || 0), 0) / 100)}</td>
                   <td className="border border-slate-300 px-2 py-2">{rows.reduce((sum, row) => sum + Number(row.employee.overtime_hours || 0), 0)}</td>
                   <td className="border border-slate-300 px-2 py-2 font-mono">{fmtMoney(rows.reduce((sum, row) => sum + cents(row.employee.overtime_pay), 0) / 100)}</td>
-                  <td className="border border-slate-300 px-2 py-2 font-mono">{fmtMoney(rows.reduce((sum, row) => sum + cents(row.employee.balance), 0) / 100)}</td>
+                  <td className="border border-slate-300 px-2 py-2 font-mono">{fmtMoney(rows.reduce((sum, row) => sum + cents(row.employee.balance_before_period), 0) / 100)}</td>
                   <td className="border border-slate-300 px-2 py-2">{rows.reduce((sum, row) => sum + Number(row.employee.worked_hours || 0), 0)}</td>
                   <td className="border border-slate-300 px-2 py-2">{rows.reduce((sum, row) => sum + Number(row.employee.present_days || 0) + Number(row.employee.half_days || 0) * 0.5, 0)}</td>
                   <td className="border border-slate-300 px-2 py-2 font-mono">{fmtMoney(totals.grossCents / 100)}</td>
@@ -1980,117 +1817,7 @@ export default function SalariesManagement() {
           </div>
         </section>}
 
-      </> : view === "ribbon" ? <section className="space-y-4" data-testid="ribbon-piecework-section">
-        <Card className="p-5">
-          <div className="flex flex-wrap items-end justify-between gap-4">
-            <div>
-              <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#39806b]">Ayanda &amp; Asive</p>
-              <h3 className="mt-1 text-xl font-semibold text-slate-950">RIBBON MATTRESS – PIECEWORK</h3>
-              <p className="mt-1 text-xs text-slate-500">Monday–Friday target 70 · Saturday target 40 · Sunday excluded</p>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              {[["day", "Day"], ["week", "Week"], ["month", "Month"], ["custom", "Custom"]].map(([mode, label]) => <Btn
-                key={mode}
-                variant={ribbonReportMode === mode ? "primary" : "outline"}
-                className="h-9 px-3 text-xs"
-                onClick={() => setRibbonReportMode(mode)}
-              >{label}</Btn>)}
-            </div>
-          </div>
-          <div className="mt-4 flex flex-wrap items-end gap-3">
-            {ribbonReportMode === "day" || ribbonReportMode === "week" || ribbonReportMode === "month"
-              ? <Input label={ribbonReportMode === "month" ? "Report month" : "Report date"}
-                  type={ribbonReportMode === "month" ? "month" : "date"}
-                  value={ribbonReportMode === "month" ? ribbonDate.slice(0, 7) : ribbonDate}
-                  onChange={(event) => setRibbonDate(ribbonReportMode === "month" ? event.target.value + "-01" : event.target.value)} />
-              : <>
-                  <Input label="Start date" type="date" value={ribbonCustomStart} onChange={(event) => setRibbonCustomStart(event.target.value)} />
-                  <Input label="End date" type="date" value={ribbonCustomEnd} onChange={(event) => setRibbonCustomEnd(event.target.value)} />
-                </>}
-          </div>
-          {ribbonPeriod && <p className="mt-3 text-xs font-medium text-slate-500">Report period: {ribbonPeriod.start} – {ribbonPeriod.end}</p>}
-        </Card>
-
-        <Card className="p-5">
-          <div className="flex flex-wrap items-end justify-between gap-3">
-            <div>
-              <h4 className="font-semibold text-slate-950">Daily production</h4>
-              <p className="mt-1 text-xs text-slate-500">Enter whole pieces for Monday–Saturday.</p>
-            </div>
-            <Input label="Production date" type="date" value={ribbonDate}
-              onChange={(event) => setRibbonDate(event.target.value)} className="w-44" />
-          </div>
-          <div className="mt-4 grid gap-3 sm:grid-cols-2">
-            {(ribbonReport?.employees || []).filter(isPieceworkTailor).map((employee) => {
-              const existing = (employee.piece_days || []).find((day) => day.date === ribbonDate)?.pieces
-                ?? (ribbonReport?.piece_days || []).find((day) => day.employee_id === employee.employee_id && day.date === ribbonDate)?.pieces;
-              const sunday = ribbonDate && new Date(ribbonDate + "T00:00:00Z").getUTCDay() === 0;
-              return <div key={employee.employee_id} className="flex items-end gap-3 rounded-xl border border-slate-200 p-3">
-                <div className="flex-1">
-                  <p className="text-sm font-semibold text-slate-950">{employee.name}</p>
-                  <p className="mt-1 text-xs text-slate-500">Saved: {existing ?? 0} pieces</p>
-                </div>
-                <div className="w-28">
-                  <Input label="Pieces" type="number" min="0" step="1"
-                    value={ribbonDrafts[employee.employee_id] ?? String(existing ?? "")}
-                    onChange={(event) => setRibbonDrafts((current) => ({ ...current, [employee.employee_id]: event.target.value }))}
-                    disabled={!!ribbonSaving[employee.employee_id] || sunday} />
-                </div>
-                <Btn onClick={() => saveRibbonProduction(employee, ribbonDate, ribbonDrafts[employee.employee_id] ?? existing ?? 0)}
-                  disabled={!!ribbonSaving[employee.employee_id] || sunday} data-testid={`ribbon-save-${employee.employee_id}`}>
-                  {ribbonSaving[employee.employee_id] ? "Saving…" : "Save"}
-                </Btn>
-              </div>;
-            })}
-          </div>
-        </Card>
-
-        <Card className="overflow-hidden">
-          <div className="border-b border-border p-4">
-            <h4 className="font-semibold text-slate-950">Piecework report</h4>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[760px] border-collapse text-sm">
-              <thead className="bg-slate-50 text-left text-[10px] uppercase text-slate-500">
-                <tr><th className="px-4 py-3">Employee</th><th className="px-4 py-3">Pieces</th><th className="px-4 py-3">Earnings</th><th className="px-4 py-3">Targets achieved</th><th className="px-4 py-3">Targets missed</th><th className="px-4 py-3">Average / day</th></tr>
-              </thead>
-              <tbody>
-                {(ribbonReport?.employees || []).filter(isPieceworkTailor).map((employee) => {
-                  const days = (employee.piece_days || []).filter((day) => day.recorded !== false);
-                  const achieved = days.filter((day) => day.recorded && day.pieces >= day.target).length;
-                  const missed = days.filter((day) => day.recorded && day.pieces < day.target).length;
-                  const average = days.length ? Number(employee.total_pieces || 0) / days.length : 0;
-                  return <tr key={employee.employee_id} className="border-t border-slate-100">
-                    <td className="px-4 py-3 font-semibold">{employee.name}</td>
-                    <td className="px-4 py-3 font-mono">{employee.total_pieces || 0}</td>
-                    <td className="px-4 py-3 font-mono">{fmtMoney(employee.piece_pay || 0)}</td>
-                    <td className="px-4 py-3">{achieved}</td>
-                    <td className="px-4 py-3">{missed}</td>
-                    <td className="px-4 py-3 font-mono">{average.toFixed(2)}</td>
-                  </tr>;
-                })}
-                {(ribbonReport?.employees || []).filter(isPieceworkTailor).length > 0 && (() => {
-                  const ribbonEmployees = (ribbonReport?.employees || []).filter(isPieceworkTailor);
-                  const allDays = ribbonEmployees.flatMap((employee) => (employee.piece_days || []).filter((day) => day.recorded));
-                  const combinedPieces = ribbonEmployees.reduce((sum, employee) => sum + Number(employee.total_pieces || 0), 0);
-                  const combinedPay = ribbonEmployees.reduce((sum, employee) => sum + cents(employee.piece_pay || 0), 0);
-                  const combinedAchieved = allDays.filter((day) => day.pieces >= day.target).length;
-                  const combinedMissed = allDays.filter((day) => day.pieces < day.target).length;
-                  const combinedAverage = allDays.length ? combinedPieces / allDays.length : 0;
-                  return <tr className="border-t-2 border-slate-300 bg-slate-50 font-semibold">
-                    <td className="px-4 py-3">Combined total</td>
-                    <td className="px-4 py-3 font-mono">{combinedPieces}</td>
-                    <td className="px-4 py-3 font-mono">{fmtMoney(combinedPay / 100)}</td>
-                    <td className="px-4 py-3">{combinedAchieved}</td>
-                    <td className="px-4 py-3">{combinedMissed}</td>
-                    <td className="px-4 py-3 font-mono">{combinedAverage.toFixed(2)}</td>
-                  </tr>;
-                })()}
-              </tbody>
-            </table>
-          </div>
-        </Card>
-      </section> : <Card className="overflow-hidden">
+      </> : <Card className="overflow-hidden">
         <div className="border-b border-border p-4">
           <h3 className="font-display text-lg font-semibold text-foreground">Payment history</h3>
           <p className="mt-1 text-xs text-muted-foreground">Recorded payments are read-only and remain separate from new borrowed balances.</p>
@@ -2116,37 +1843,6 @@ export default function SalariesManagement() {
           </div>}
       </Card>}
 
-      <Modal open={currentBalancesOpen} onClose={() => setCurrentBalancesOpen(false)} title="All employees — Current balances">
-        <div className="space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-            <span>{currentBalances?.length || 0} employees</span>
-            <span>Last refreshed: {currentBalancesRefreshedAt || "—"}</span>
-          </div>
-          <div className="max-h-[60vh] overflow-y-auto rounded-xl border border-slate-200">
-            <table className="w-full text-sm">
-              <thead className="sticky top-0 bg-slate-50 text-left text-[11px] uppercase tracking-wide text-slate-500">
-                <tr><th className="px-3 py-2">Employee</th><th className="px-3 py-2">Department</th><th className="px-3 py-2 text-right">Total current balance</th></tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {(currentBalances || []).map((employee) => (
-                  <tr key={employee.employee_id}>
-                    <td className="px-3 py-2 font-medium text-slate-800">{employee.name || "Unnamed"}</td>
-                    <td className="px-3 py-2 text-slate-500">{salaryDepartment(employee)}</td>
-                    <td className="px-3 py-2 text-right font-mono font-semibold tabular-nums">{fmtMoney(employee.balance || 0)}</td>
-                  </tr>
-                ))}
-                {!currentBalances?.length && <tr><td colSpan={3} className="px-3 py-6 text-center text-slate-500">No employee balances available.</td></tr>}
-              </tbody>
-              <tfoot className="sticky bottom-0 border-t border-slate-200 bg-slate-50">
-                <tr><td colSpan={2} className="px-3 py-2 font-semibold text-slate-700">Combined total</td><td className="px-3 py-2 text-right font-mono font-bold">{fmtMoney((currentBalances || []).reduce((sum, employee) => sum + Number(employee.balance || 0), 0))}</td></tr>
-              </tfoot>
-            </table>
-          </div>
-          <div className="flex justify-end">
-            <Btn variant="outline" onClick={() => setCurrentBalancesOpen(false)}>Close</Btn>
-          </div>
-        </div>
-      </Modal>
       <Modal open={!!advanceModal} onClose={() => setAdvanceModal(null)} title={"Add borrowed balance — " + (advanceModal?.employee_name || "")}>
         {advanceModal && <div className="space-y-4">
           <Input label="Amount borrowed (R)" type="number" min="0.01" step="0.01" value={advanceModal.amount} onChange={(event) => setAdvanceModal({ ...advanceModal, amount: event.target.value })} data-testid="salary-advance-amount" />

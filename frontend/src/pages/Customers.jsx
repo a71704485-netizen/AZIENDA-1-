@@ -6,8 +6,11 @@ import { fmtMoney, fmtDate, newKey, STATUS_META, today } from "@/lib/format";
 import { Card, Btn, Input, Select, Badge, Modal, PageHeader, Empty, Textarea } from "@/components/common";
 import { useAuth } from "@/context/AuthContext";
 import { usesPriceZones } from "@/lib/company";
-import { Users, Search, Plus, Pencil, Eye, Trash2 } from "lucide-react";
+import { Users, Search, Plus, Pencil, Eye, Trash2, Wallet, Download, FileText } from "lucide-react";
 import { PAYMENT_METHODS, RECEIVING_OPTIONS } from "@/lib/paymentMethods";
+import { buildCustomerBalanceRows } from "@/lib/customerBalanceSummary.mjs";
+import { downloadCustomerBalancePdf } from "@/lib/customerBalancePdf.mjs";
+import CustomerStatement from "@/components/CustomerStatement";
 
 const blank = { name: "", client_number: "", phone: "", email: "", address: "", city: "", notes: "", default_zone: 1, payment_terms: "Due on Delivery", active: true };
 
@@ -39,9 +42,17 @@ export default function Customers() {
   const [advanceForm, setAdvanceForm] = useState(null);
   const [advanceAllocation, setAdvanceAllocation] = useState(null);
   const [advanceSaving, setAdvanceSaving] = useState(false);
+  const [statementsOpen, setStatementsOpen] = useState(false);
+  const [allBalancesOpen, setAllBalancesOpen] = useState(false);
+  const [allBalancesLoading, setAllBalancesLoading] = useState(false);
+  const [allBalancesRows, setAllBalancesRows] = useState([]);
+  const [allBalancesError, setAllBalancesError] = useState("");
+  const [downloadingAllBalancesPdf, setDownloadingAllBalancesPdf] = useState(false);
   const [sp, setSp] = useSearchParams();
   const nav = useNavigate();
   const profileRequest = useRef(0);
+  const allBalancesRequest = useRef(0);
+  const isSuperIqFoam = user?.company_id === "superiqfoam";
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -79,10 +90,61 @@ export default function Customers() {
     setPage(1);
     setProfile(null);
     setModal(null);
+    allBalancesRequest.current += 1;
+    setAllBalancesOpen(false);
+    setAllBalancesRows([]);
+    setAllBalancesError("");
     profileRequest.current += 1;
   }, [user?.company_id]);
 
   const load = () => setReload((current) => current + 1);
+  const loadAllCustomerBalances = async () => {
+    if (!isSuperIqFoam) return;
+    const requestId = ++allBalancesRequest.current;
+    setAllBalancesOpen(true);
+    setAllBalancesLoading(true);
+    setAllBalancesRows([]);
+    setAllBalancesError("");
+    try {
+      const [customers, standardInvoices, expressInvoices] = await Promise.all([
+        api.get("/customers"),
+        api.get("/invoices"),
+        api.get("/invoices", { express: true }),
+      ]);
+      if (allBalancesRequest.current !== requestId) return;
+      setAllBalancesRows(buildCustomerBalanceRows(customers, [...standardInvoices, ...expressInvoices]));
+    } catch (error) {
+      if (allBalancesRequest.current !== requestId) return;
+      const message = apiError(error);
+      setAllBalancesError(message);
+      toast.error(message);
+    } finally {
+      if (allBalancesRequest.current === requestId) setAllBalancesLoading(false);
+    }
+  };
+  const closeAllCustomerBalances = () => {
+    allBalancesRequest.current += 1;
+    setAllBalancesOpen(false);
+    setAllBalancesLoading(false);
+  };
+  const downloadAllCustomerBalancesPdf = async () => {
+    if (!isSuperIqFoam || downloadingAllBalancesPdf) return;
+    setDownloadingAllBalancesPdf(true);
+    try {
+      const balanceCentsByCustomer = Object.fromEntries(
+        allBalancesRows.map(({ customer, balanceCents }) => [customer.id, balanceCents]),
+      );
+      await downloadCustomerBalancePdf(
+        allBalancesRows.map(({ customer }) => customer),
+        balanceCentsByCustomer,
+        { express: false, generatedDate: today(), includeZeroBalances: true },
+      );
+    } catch (error) {
+      toast.error(apiError(error));
+    } finally {
+      setDownloadingAllBalancesPdf(false);
+    }
+  };
   useEffect(() => { if (sp.get("add")) { setModal({ ...blank }); setSp({}); } }, [sp]);
 
   const save = async () => {
@@ -246,8 +308,70 @@ export default function Customers() {
   return (
     <div>
       <PageHeader title="Customers" subtitle={loading ? "Loading customers..." : `Showing ${rangeStart}–${rangeEnd} of ${total.toLocaleString()} customers`}>
+        <Btn variant="outline" onClick={() => setStatementsOpen(true)} data-testid="statements-btn"><FileText size={16} /> STATEMENTS</Btn>
+        {isSuperIqFoam && <Btn variant="outline" onClick={loadAllCustomerBalances} data-testid="all-customers-balances-btn"><Wallet size={16} /> ALL CUSTOMERS BALANCES</Btn>}
         <Btn onClick={() => setModal({ ...blank })} data-testid="add-customer-btn"><Plus size={16} /> Add Customer</Btn>
       </PageHeader>
+
+      <CustomerStatement open={statementsOpen} onClose={() => setStatementsOpen(false)} />
+
+      {isSuperIqFoam && (
+        <Modal open={allBalancesOpen} onClose={closeAllCustomerBalances} title="All Customers Balances" wide>
+          <div className="space-y-3">
+            {allBalancesLoading ? (
+              <p className="p-6 text-sm text-slate-400" role="status">Loading all customer balances...</p>
+            ) : allBalancesError ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-red-50 p-4 text-sm text-red-700">
+                <span>{allBalancesError}</span>
+                <Btn variant="outline" onClick={loadAllCustomerBalances} data-testid="retry-all-customer-balances">Retry</Btn>
+              </div>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <p className="text-sm text-slate-500">
+                    {allBalancesRows.length.toLocaleString()} customers · Total balance:{" "}
+                    <b className="font-mono text-slate-800">
+                      {fmtMoney(allBalancesRows.reduce((total, row) => total + row.balanceCents, 0) / 100)}
+                    </b>
+                  </p>
+                  <Btn
+                    variant="outline"
+                    onClick={downloadAllCustomerBalancesPdf}
+                    disabled={downloadingAllBalancesPdf}
+                    data-testid="download-all-customer-balances-pdf"
+                  >
+                    <Download size={15} /> {downloadingAllBalancesPdf ? "Preparing PDF..." : "Download PDF to print"}
+                  </Btn>
+                </div>
+                <div className="max-h-[65vh] overflow-auto rounded-lg border border-border">
+                  <table className="w-full text-sm">
+                    <thead className="sticky top-0 bg-slate-50 text-left text-xs text-slate-500">
+                      <tr>
+                        <th className="px-4 py-3 font-semibold">Customer</th>
+                        <th className="px-4 py-3 font-semibold">Client Number</th>
+                        <th className="px-4 py-3 text-right font-semibold">Balance</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {allBalancesRows.map(({ customer, balanceCents }) => (
+                        <tr
+                          key={customer.id}
+                          className={`border-t border-border/60 ${balanceCents === 0 ? "text-slate-400" : "text-slate-700"}`}
+                          data-testid={`all-customer-balance-${customer.id}`}
+                        >
+                          <td className="px-4 py-3 font-semibold">{customer.name}</td>
+                          <td className="px-4 py-3">{customer.client_number || "—"}</td>
+                          <td className="px-4 py-3 text-right font-mono font-semibold">{fmtMoney(balanceCents / 100)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+          </div>
+        </Modal>
+      )}
 
       <Card className="p-4 mb-4 flex flex-col sm:flex-row gap-3">
         <div className="relative flex-1">

@@ -22,6 +22,11 @@ def grv_line_total_quantity(line, accepted=None):
 def grv_line_total_value(line):
     return Decimal(str(recalculate_grv_line(line)["total_value"]))
 
+def raw_material_line_total_value(line):
+    accepted = _grv_decimal(line.get("accepted_quantity"), "accepted quantity")
+    unit_cost = _grv_decimal(line.get("unit_cost"), "unit cost")
+    value = (accepted * unit_cost).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return _grv_float(value, "line total")
 
 def _grv_decimal(value, name):
     try:
@@ -81,7 +86,20 @@ def recalculate_grv_line(line):
 
 
 def recalculate_grv_totals(grv):
-    lines = [recalculate_grv_line(line) for line in grv.get("items", [])]
+    raw_nonchemical = (
+        grv.get("purpose") == "raw_material"
+        and not grv.get("is_chemical")
+    )
+    lines = [
+        {
+            **line,
+            "total_value": raw_material_line_total_value(line),
+        }
+        if raw_nonchemical
+        and str(line.get("category") or "").strip().casefold() != "chemical"
+        else recalculate_grv_line(line)
+        for line in grv.get("items", [])
+    ]
     subtotal = sum(
         (Decimal(str(line["total_value"])) for line in lines),
         Decimal("0"),

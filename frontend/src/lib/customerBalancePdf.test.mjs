@@ -17,6 +17,18 @@ test("customer balance rows exclude zero balances and sort remaining clients alp
   ]);
 });
 
+test("all-customer PDF rows include zero balances and place them last", () => {
+  const rows = buildCustomerBalanceRows([
+    { id: "zero", name: "Alpha Zero" },
+    { id: "due", name: "Beta Due" },
+  ], { due: 2500 }, { includeZeroBalances: true });
+
+  assert.deepEqual(rows.map(({ name, balanceCents }) => [name, balanceCents]), [
+    ["Beta Due", 2500],
+    ["Alpha Zero", 0],
+  ]);
+});
+
 test("customer balance PDF contains one complete client list and a report total", () => {
   const pdf = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
   const rows = buildCustomerBalanceRows([
@@ -40,6 +52,26 @@ test("customer balance PDF contains one complete client list and a report total"
   ]) {
     assert.ok(content.includes(text), `Expected PDF to contain "${text}"`);
   }
+});
+
+test("all-customer PDF prints the all-customers label and zero balances", () => {
+  const pdf = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
+  const rows = buildCustomerBalanceRows([
+    { id: "zero", name: "Zero Balance Client" },
+    { id: "due", name: "Balance Due Client" },
+  ], { due: 2500 }, { includeZeroBalances: true });
+
+  drawCustomerBalancePdf(pdf, rows, {
+    express: false,
+    generatedDate: "30 Nov 2026",
+    includeZeroBalances: true,
+  });
+
+  const content = pdf.output();
+  assert.ok(content.includes("All Customers"));
+  assert.ok(content.includes("Balance Due Client"));
+  assert.ok(content.includes("Zero Balance Client"));
+  assert.ok(content.includes("R 0.00"));
 });
 
 test("customer balance PDF paginates large client lists without dropping rows", () => {

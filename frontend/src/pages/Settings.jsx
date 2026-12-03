@@ -874,6 +874,7 @@ useEffect(() => {
                 <p className="mt-2 text-xs">Never paste access keys into this page or send them in chat. Ask the hosting administrator to configure them as server secrets.</p>
               </div>
             )}
+
             {recoveryCopy && (
               <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900" role="status">
                 <p className="font-semibold">Separate recovery copy created. Live data was not overwritten.</p>

@@ -434,7 +434,36 @@ def test_dashboard_profit_exposes_exact_incomplete_source_counts():
     assert any("1 employee" in reason for reason in totals["profit_unavailable_reasons"])
 
 
-def test_dashboard_financial_totals_counts_standard_invoices_and_all_payment_sections():
+def test_dashboard_sales_regression_excludes_3_million_express_invoices_and_duplicates():
+    totals = dashboard_financial_totals(
+        "2026-11-01",
+        "2026-11-30",
+        invoices=[
+            {"id": "standard-1", "number": "100", "date": "2026-11-03", "status": "issued", "total": 120000},
+            {"id": "express-1", "number": "EW-100", "date": "2026-11-03", "status": "issued", "invoice_type": "express", "total": 3000000},
+            {"id": "standard-1", "number": "100", "date": "2026-11-03", "status": "issued", "total": 120000},
+            {"id": "opening", "number": "OB-1", "date": "2026-11-03", "status": "issued", "opening_balance": True, "total": 500000},
+            {"id": "draft", "number": None, "date": "2026-11-03", "status": "draft", "total": 500000},
+            {"id": "void", "number": "102", "date": "2026-11-03", "status": "void", "total": 500000,
+             "audit": [{"action": "voided", "at": "2026-11-04"}]},
+        ],
+        payments=[],
+        expenses=[],
+        vehicle_records=[],
+        buyings=[],
+        grvs=[],
+        outstanding=0,
+        outstanding_status="available",
+        zone2_stock=0,
+        zone2_stock_status="available",
+    )
+
+    assert totals["total_invoiced"] == 120000
+    assert totals["sales_status"] == "available"
+    assert totals["sales_unverified_count"] == 0
+
+
+def test_dashboard_financial_totals_counts_only_standard_invoices_and_all_payment_sections():
     totals = dashboard_financial_totals(
         "2026-10-01",
         "2026-10-31",
@@ -451,7 +480,7 @@ def test_dashboard_financial_totals_counts_standard_invoices_and_all_payment_sec
         buyings=[],
     )
 
-    assert totals["total_invoiced"] == 500
+    assert totals["total_invoiced"] == 100
     assert totals["revenue"] == 30
 
 

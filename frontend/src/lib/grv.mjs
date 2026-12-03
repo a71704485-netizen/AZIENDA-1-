@@ -20,6 +20,13 @@ export function parseGrvDecimal(value) {
   return Number(normalized);
 }
 
+export function rawMaterialLineValue(line = {}) {
+  const acceptedQuantity = parseGrvDecimal(line.accepted_quantity);
+  const unitCost = parseGrvDecimal(line.unit_cost);
+  if (!Number.isFinite(acceptedQuantity) || !Number.isFinite(unitCost)) return 0;
+  return Math.round((acceptedQuantity * unitCost + Number.EPSILON) * 100) / 100;
+}
+
 export function grvLineCalculations(line = {}) {
   const containerCount = Number(line.container_count ?? line.accepted_quantity ?? 0) || 0;
   const containerCapacity = Number(line.container_capacity ?? line.size ?? 0) || 0;

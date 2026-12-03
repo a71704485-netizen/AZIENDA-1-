@@ -33,19 +33,19 @@ def calculate_salary_hours(records, half_day_hours=4):
             )
             end_minutes = end.hour * 60 + end.minute
             overtime_after_17 = max(0, (end_minutes - 17 * 60) / 60)
-            manual_overtime = max(0.0, float(record.get("overtime_hours") or 0))
+            manual_overtime = 0.0
         else:
             weekday = date.fromisoformat(record["date"]).weekday()
             default_full_day = SATURDAY_REGULAR_HOURS if weekday == 5 else WEEKDAY_REGULAR_HOURS if weekday < 5 else 0
             worked_hours = default_full_day if status == "Present" else float(half_day_hours) if status == "Half Day" else 0
-            manual_overtime = max(0.0, float(record.get("overtime_hours") or 0))
+            manual_overtime = 0.0
             overtime_after_17 = 0.0
 
         weekday = date.fromisoformat(record["date"]).weekday()
         scheduled_hours = SATURDAY_REGULAR_HOURS if weekday == 5 else WEEKDAY_REGULAR_HOURS if weekday < 5 else 0
         worked_hours = max(0, worked_hours)
-        overtime = manual_overtime if manual_overtime > 0 else overtime_after_17
-        regular = max(0, worked_hours - overtime)
+        regular = max(0, worked_hours - overtime_after_17)
+        overtime = overtime_after_17 + manual_overtime
         attendance_fraction = 1 if status == "Present" else 0.5 if status == "Half Day" else 0
         if scheduled_hours:
             attendance_fraction = min(attendance_fraction, min(regular, scheduled_hours) / scheduled_hours)

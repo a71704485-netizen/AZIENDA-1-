@@ -1,6 +1,28 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { grvLineCalculations, grvTotals, parseGrvDecimal, updateGrvReceivedQuantity } from "./grv.mjs";
+import {
+  grvLineCalculations,
+  grvTotals,
+  parseGrvDecimal,
+  rawMaterialLineValue,
+  updateGrvReceivedQuantity,
+} from "./grv.mjs";
+
+test("non-chemical raw-material Value uses accepted purchase units, not size or unit conversion", () => {
+  for (const unit of ["kg", "L", "pcs"]) {
+    assert.equal(rawMaterialLineValue({
+      accepted_quantity: 20,
+      size: "20",
+      container_capacity: 20,
+      unit,
+      unit_cost: 1050,
+    }), 21000);
+  }
+});
+
+test("raw-material Value rounds to cents", () => {
+  assert.equal(rawMaterialLineValue({ accepted_quantity: 3, unit_cost: 0.335 }), 1.01);
+});
 
 test("accepted GRV quantity follows received quantity until changed manually", () => {
   const initial = {

@@ -104,7 +104,7 @@ export function Modal({ open, onClose, title, children, wide = false }) {
             role="dialog"
             aria-modal="true"
             aria-labelledby={titleId}
-            className={`liquid-glass-surface my-0 flex w-full flex-col overflow-hidden rounded-2xl border border-white/70 shadow-2xl sm:my-4 ${wide ? "max-w-3xl" : "max-w-lg"}`}
+            className={`liquid-glass-surface my-0 flex w-full flex-col overflow-hidden rounded-2xl border border-white/70 shadow-2xl sm:my-4 ${wide === "xl" ? "max-w-5xl" : wide ? "max-w-3xl" : "max-w-lg"}`}
             onClick={(e) => e.stopPropagation()}
             style={{ maxHeight: "calc(100dvh - 1.5rem - env(safe-area-inset-top) - env(safe-area-inset-bottom))" }}
             initial={reduceMotion ? false : { opacity: 0, y: 12, scale: 0.975 }}
@@ -134,7 +134,7 @@ export function PageHeader({ title, subtitle, children }) {
         <h1 className="text-2xl sm:text-3xl font-bold text-slate-900 font-display">{title}</h1>
         {subtitle && <p className="text-sm text-slate-500 mt-1">{subtitle}</p>}
       </div>
-      <div className="flex items-center gap-2">{children}</div>
+      <div className="flex flex-wrap items-center gap-2">{children}</div>
     </div>
   );
 }

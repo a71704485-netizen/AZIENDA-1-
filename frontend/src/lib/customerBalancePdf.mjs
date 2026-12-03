@@ -13,15 +13,24 @@ const TEXT = [30, 41, 59];
 const MUTED = [100, 116, 139];
 const BORDER = [203, 213, 225];
 
-export const buildCustomerBalanceRows = (customers, balanceCentsByCustomer) => (
+export const buildCustomerBalanceRows = (
+  customers,
+  balanceCentsByCustomer,
+  { includeZeroBalances = false } = {},
+) => (
   customers
     .map((customer) => ({
       id: customer.id,
       name: customer.name || "Unnamed customer",
       balanceCents: balanceCentsByCustomer[customer.id] || 0,
     }))
-    .filter((customer) => customer.balanceCents !== 0)
-    .sort((a, b) => a.name.localeCompare(b.name) || String(a.id).localeCompare(String(b.id)))
+    .filter((customer) => includeZeroBalances || customer.balanceCents !== 0)
+    .sort((a, b) => (
+      Number(includeZeroBalances && a.balanceCents === 0)
+      - Number(includeZeroBalances && b.balanceCents === 0)
+      || a.name.localeCompare(b.name)
+      || String(a.id).localeCompare(String(b.id))
+    ))
 );
 
 const formatBalance = (cents) => {
@@ -41,7 +50,7 @@ const fitText = (pdf, value, maxWidth) => {
   return `${text}...`;
 };
 
-export const drawCustomerBalancePdf = (pdf, rows, { express, generatedDate }) => {
+export const drawCustomerBalancePdf = (pdf, rows, { express, generatedDate, includeZeroBalances = false }) => {
   const pageCount = Math.max(1, Math.ceil(rows.length / ROWS_PER_PAGE));
   const totalCents = rows.reduce((total, row) => total + row.balanceCents, 0);
   const contentWidth = PAGE_WIDTH - MARGIN * 2;
@@ -61,7 +70,12 @@ export const drawCustomerBalancePdf = (pdf, rows, { express, generatedDate }) =>
     pdf.text("CLIENT BALANCE REPORT", MARGIN + 5, 27);
     pdf.setFont("helvetica", "normal");
     pdf.setFontSize(9);
-    pdf.text(express ? "Express Website" : "Clients", PAGE_WIDTH - MARGIN - 5, 20, { align: "right" });
+    pdf.text(
+      includeZeroBalances ? "All Customers" : express ? "Express Website" : "Clients",
+      PAGE_WIDTH - MARGIN - 5,
+      20,
+      { align: "right" },
+    );
     pdf.setFontSize(8);
     pdf.text(`Page ${pageIndex + 1} of ${pageCount}`, PAGE_WIDTH - MARGIN - 5, 27, { align: "right" });
 
@@ -122,11 +136,15 @@ export const drawCustomerBalancePdf = (pdf, rows, { express, generatedDate }) =>
   }
 };
 
-export async function downloadCustomerBalancePdf(customers, balanceCentsByCustomer, { express, generatedDate }) {
+export async function downloadCustomerBalancePdf(
+  customers,
+  balanceCentsByCustomer,
+  { express, generatedDate, includeZeroBalances = false },
+) {
   const { jsPDF } = await import("jspdf");
   const pdf = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
-  const rows = buildCustomerBalanceRows(customers, balanceCentsByCustomer);
-  drawCustomerBalancePdf(pdf, rows, { express, generatedDate });
-  const section = express ? "Express" : "Clients";
+  const rows = buildCustomerBalanceRows(customers, balanceCentsByCustomer, { includeZeroBalances });
+  drawCustomerBalancePdf(pdf, rows, { express, generatedDate, includeZeroBalances });
+  const section = includeZeroBalances ? "All_Customers" : express ? "Express" : "Clients";
   pdf.save(`SUPER_IQ_FOAM_${section}_Balances_${generatedDate}.pdf`);
 }

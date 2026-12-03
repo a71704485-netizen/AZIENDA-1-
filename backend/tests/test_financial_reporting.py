@@ -58,6 +58,158 @@ def test_financial_record_dates_use_the_company_reporting_timezone():
     ) == date(2026, 11, 1)
 
 
+def test_historical_outstanding_reconstructs_month_end_partial_payments(monkeypatch):
+    monkeypatch.setattr(server, "local_today", lambda: date(2026, 12, 31))
+    invoice = {
+        "id": "invoice-10k", "number": "100", "date": "2026-11-01",
+        "created_at": "2026-11-01T10:00:00+02:00", "status": "issued",
+        "total": 10000,
+    }
+    payments = [
+        {"id": "nov-payment", "invoice_id": "invoice-10k", "date": "2026-11-15", "amount": 4000},
+        {"id": "dec-payment", "invoice_id": "invoice-10k", "date": "2026-12-15", "amount": 6000},
+    ]
+
+    november = server.historical_outstanding_as_of(
+        [invoice], payments, [], date(2026, 11, 30),
+    )
+    december = server.historical_outstanding_as_of(
+        [invoice], payments, [], date(2026, 12, 31),
+    )
+
+    assert november["value"] == 6000
+    assert november["rows"][0]["amount"] == 6000
+    assert december["value"] == 0
+    assert december["rows"] == []
+
+    november_report = server.build_financial_report(
+        date(2026, 11, 1), date(2026, 11, 30), "expenses_only",
+        invoices=[invoice], payments=payments[:1], linked_payments=payments,
+        expenses=[], vehicle_records=[], buyings=[], grvs=[], invoice_movements=[],
+        all_outstanding_invoices=[invoice], all_outstanding_payments=payments,
+        all_outstanding_customer_balances=[], stock_value_zone2=0,
+    )
+    assert november_report["summary"]["payments_received"] == 4000
+    assert november_report["summary"]["pending_payments"] == 6000
+
+def test_historical_outstanding_accounts_for_reversals_and_allocation_timestamps(monkeypatch):
+    monkeypatch.setattr(server, "local_today", lambda: date(2026, 12, 31))
+    invoice = {
+        "id": "invoice-10k", "number": "100", "date": "2026-11-01",
+        "status": "issued", "total": 10000,
+    }
+    payments = [
+        {
+            "id": "reversed-in-december", "invoice_id": "invoice-10k",
+            "date": "2026-11-15", "amount": 4000, "reversed": True,
+            "reversed_at": "2026-12-10T09:00:00+02:00",
+        },
+        {
+            "id": "advance-allocation", "invoice_id": "invoice-10k",
+            "advance_allocation": True, "date": "2026-11-20", "amount": 2000,
+            "created_at": "2026-12-05T09:00:00+02:00",
+        },
+    ]
+
+    november = server.historical_outstanding_as_of(
+        [invoice], payments, [], date(2026, 11, 30),
+    )
+    december = server.historical_outstanding_as_of(
+        [invoice], payments, [], date(2026, 12, 31),
+    )
+
+    assert november["value"] == 6000
+    assert december["value"] == 8000
+
+
+def test_historical_outstanding_is_unavailable_when_payment_history_is_missing():
+    result = server.historical_outstanding_as_of(
+        [{
+            "id": "invoice-1", "number": "100", "date": "2026-11-01",
+            "status": "issued", "total": 10000,
+        }],
+        [{"id": "undated", "invoice_id": "invoice-1", "amount": 4000}],
+        [],
+        date(2026, 11, 30),
+    )
+
+    assert result["status"] == "incomplete"
+    assert result["value"] is None
+    assert result["known_value"] == 0
+
+
+def test_historical_outstanding_flags_unledgered_customer_balance():
+    result = server.historical_outstanding_as_of(
+        [], [], [{"id": "customer-1", "other_balance": 0}],
+        date(2026, 11, 30),
+    )
+
+    assert result["status"] == "incomplete"
+    assert result["value"] is None
+
+
+def test_historical_outstanding_includes_current_customer_balance(monkeypatch):
+    as_of = date(2026, 12, 1)
+    monkeypatch.setattr(server, "local_today", lambda: as_of)
+
+    result = server.historical_outstanding_as_of(
+        [], [], [{"id": "customer-1", "other_balance": 125.25}], as_of,
+    )
+
+    assert result["value"] == 125.25
+    assert result["rows"][0]["amount"] == 125.25
+
+
+def test_financial_period_loader_reads_past_five_thousand_records(monkeypatch):
+    rows = [
+        {"id": f"invoice-{index}", "date": "2026-10-15"}
+        for index in range(5001)
+    ]
+    rows.append({"id": "created-at-payment", "created_at": "2026-10-15T10:00:00+02:00"})
+
+    class Cursor:
+        async def to_list(self, limit):
+            assert limit is None
+            return rows
+
+    class Collection:
+        def find(self, _query, _projection):
+            return Cursor()
+
+    monkeypatch.setattr(server, "db", {"invoices": Collection()})
+
+    result = asyncio.run(server.financial_period_records(
+        "invoices", date(2026, 10, 1), date(2026, 10, 31),
+    ))
+
+    assert len(result) == 5001
+
+
+def test_payment_period_loader_includes_created_at_only_legacy_payments(monkeypatch):
+    class Cursor:
+        async def to_list(self, limit):
+            assert limit is None
+            return [
+                {"id": "legacy-payment", "created_at": "2026-10-15T10:00:00+02:00"},
+                {"id": "undated-payment"},
+            ]
+
+    class Collection:
+        def find(self, query, _projection):
+            date_filters = query["$and"][0]["$or"]
+            assert any("created_at" in clause for clause in date_filters)
+            assert {"date": None} in date_filters
+            return Cursor()
+
+    monkeypatch.setattr(server, "db", {"payments": Collection()})
+
+    records = asyncio.run(server.financial_period_records(
+        "payments", date(2026, 10, 1), date(2026, 10, 31),
+    ))
+
+    assert [record["id"] for record in records] == ["legacy-payment", "undated-payment"]
+
+
 def test_financial_zone2_stock_value_uses_confirmed_company_prices_and_current_stock():
     token = server.active_company_id.set("superiqfoam")
     try:
@@ -166,7 +318,7 @@ def test_dashboard_completed_orders_counts_only_unique_orders_in_selected_period
     assert asyncio.run(server.dashboard_completed_orders_in_period("2026-03-01", "2026-03-04")) == 2
 
 def test_dashboard_compare_returns_all_five_financial_metrics(monkeypatch):
-    async def financial_period(start, end):
+    async def financial_period(start, end, user=None):
         return {
             "total_invoiced": 100,
             "revenue": 60,
@@ -208,7 +360,7 @@ def report_data(mode, salary_rows=()):
         invoices=[
             {
                 "id": "invoice-known", "number": "100", "date": "2026-10-27",
-                "status": "issued", "total": 200, "amount_paid": 0,
+                "status": "issued", "total": 200, "amount_paid": 50,
                 "customer_name": "Customer A",
                 "items": [{"qty": 2, "category": "Foam", "size": "1x1"}],
             },
@@ -218,7 +370,8 @@ def report_data(mode, salary_rows=()):
                 "customer_name": "Customer B", "items": [{"qty": 1}],
             },
             {"id": "draft", "number": None, "date": "2026-10-28", "status": "draft", "total": 999},
-            {"id": "void", "number": "102", "date": "2026-10-28", "status": "void", "total": 999},
+            {"id": "void", "number": "102", "date": "2026-10-28", "status": "void", "total": 999,
+             "audit": [{"action": "voided", "at": "2026-10-29"}]},
         ],
         payments=[
             {
@@ -226,7 +379,8 @@ def report_data(mode, salary_rows=()):
                 "invoice_number": "100", "customer_name": "Customer A",
                 "date": "2026-10-29", "amount": 25, "method": "Cash",
             },
-            {"id": "payment-reversed", "invoice_id": "invoice-known", "date": "2026-10-29", "amount": 90, "reversed": True},
+            {"id": "payment-reversed", "invoice_id": "invoice-known", "date": "2026-10-29", "amount": 90,
+             "reversed": True, "reversed_at": "2026-10-30"},
         ],
         linked_payments=[
             {
@@ -239,7 +393,8 @@ def report_data(mode, salary_rows=()):
                 "date": "2026-10-29", "created_at": "2026-10-29T09:00:00",
                 "amount": 25, "method": "Cash",
             },
-            {"invoice_id": "invoice-known", "amount": 90, "reversed": True},
+            {"invoice_id": "invoice-known", "amount": 90, "date": "2026-10-29",
+             "reversed": True, "reversed_at": "2026-10-30"},
         ],
         expenses=[
             {"id": "expense", "date": "2026-10-30", "category": "Fuel", "amount": 10},
@@ -371,8 +526,8 @@ def test_company_profit_uses_sales_outstanding_stock_and_deducts_all_cost_groups
     assert summary["cash_result"] == -110
     assert summary["cogs"] is None
     assert summary["stock_value_zone2"] == 0
-    assert summary["final_profit"] == 535
-    assert summary["profit_margin"] == 178.33
+    assert summary["final_profit"] == 415
+    assert summary["profit_margin"] == 138.33
     assert summary["historical_cost_unavailable_count"] == 1
     assert [row["id"] for row in report["transactions"]["invoices"]] == [
         "invoice-known", "invoice-unknown",
@@ -427,8 +582,8 @@ def test_financial_report_outstanding_balances_include_invoices_from_every_perio
             },
         ],
         all_outstanding_payments=[
-            {"id": "old-payment", "invoice_id": "old-invoice", "amount": 25},
-            {"id": "current-payment", "invoice_id": "current-invoice", "amount": 50},
+            {"id": "old-payment", "invoice_id": "old-invoice", "amount": 25, "date": "2026-10-20"},
+            {"id": "current-payment", "invoice_id": "current-invoice", "amount": 50, "date": "2026-11-10"},
         ],
     )
 
@@ -623,7 +778,7 @@ def test_financial_report_deduplicates_payments_and_invoice_records_by_id():
     assert payment_day["payment_count"] == 1
 
 
-def test_financial_report_sales_include_standard_and_express_invoices():
+def test_financial_report_sales_include_only_standard_invoices():
     standard_invoice = {
         "id": "standard-invoice", "number": "100", "date": "2026-10-27",
         "status": "issued", "total": 200, "customer_name": "Customer A",
@@ -656,15 +811,15 @@ def test_financial_report_sales_include_standard_and_express_invoices():
         invoice_movements=[],
     )
 
-    assert report["summary"]["total_invoices"] == 500
+    assert report["summary"]["total_invoices"] == 200
     assert [row["id"] for row in report["transactions"]["invoices"]] == [
-        "standard-invoice", "express-invoice",
+        "standard-invoice",
     ]
     assert report["summary"]["payments_received"] == 60
     assert {row["id"] for row in report["transactions"]["payments"]} == {
         "standard-payment", "express-payment",
     }
-    assert report["summary"]["final_profit"] == 940
+    assert report["summary"]["final_profit"] == 375
 
 
 def test_estimated_profit_is_unavailable_when_zone2_stock_value_is_incomplete():
@@ -686,14 +841,21 @@ def test_estimated_profit_is_unavailable_when_zone2_stock_value_is_incomplete():
     assert report["summary"]["profit_margin"] is None
 
 
-def test_estimated_profit_uses_requested_formula_and_keeps_chemical_value_separate():
+def test_owner_profit_uses_requested_formula_and_keeps_chemical_value_separate():
     report = server.build_financial_report(
         date(2026, 10, 1), date(2026, 10, 31), "expenses_only",
         invoices=[{
             "id": "invoice-1", "number": "100", "date": "2026-10-15",
             "status": "issued", "total": 200, "amount_paid": 100,
         }],
-        payments=[], linked_payments=[],
+        payments=[{
+            "id": "paid-invoice-1", "invoice_id": "invoice-1",
+            "date": "2026-10-20", "amount": 100,
+        }],
+        linked_payments=[{
+            "id": "paid-invoice-1", "invoice_id": "invoice-1",
+            "date": "2026-10-20", "amount": 100,
+        }],
         expenses=[{"id": "expense-1", "date": "2026-10-15", "amount": 10}],
         vehicle_records=[],
         buyings=[{"id": "buying-1", "date": "2026-10-15", "amount": 20}],
@@ -709,8 +871,34 @@ def test_estimated_profit_uses_requested_formula_and_keeps_chemical_value_separa
     assert report["summary"]["pending_payments"] == 100
     assert report["summary"]["stock_value_zone2"] == 500
     assert report["summary"]["chemical_stock_value"] == 10000
-    assert report["summary"]["final_profit"] == 790
-    assert report["summary"]["profit_margin"] == 395
+    assert report["summary"]["final_profit"] == 730
+    assert report["summary"]["profit_margin"] == 365
+
+
+def test_owner_actual_profit_and_margin_follow_exact_formula():
+    actual_profit = server.owner_actual_profit(500000, 120000, 200000, 300000)
+
+    assert actual_profit == 520000
+    assert server.owner_profit_margin(actual_profit, 500000) == 104
+
+
+def test_dashboard_payment_reversal_is_applied_as_of_period_end():
+    payment = {
+        "id": "payment-1", "date": "2026-11-15", "amount": 100,
+        "reversed": True, "reversed_at": "2026-12-10T09:00:00+02:00",
+    }
+
+    november = server.profit_from_records(
+        "2026-11-01", "2026-11-30", payments=[payment], expenses=[],
+        vehicle_records=[], buyings=[], grvs=[],
+    )
+    december = server.profit_from_records(
+        "2026-12-01", "2026-12-31", payments=[payment], expenses=[],
+        vehicle_records=[], buyings=[], grvs=[],
+    )
+
+    assert november["revenue"] == 100
+    assert december["revenue"] == 0
 
 
 def test_financial_report_with_restricted_inventory_does_not_expose_stock_value():
@@ -838,7 +1026,7 @@ def test_invoice_return_allocation_restores_the_original_batch_cost(monkeypatch)
         },
     ]
 
-    async def find_movements(_collection, query):
+    async def find_movements(_collection, query, **_kwargs):
         return [
             item for item in movements
             if item["invoice_id"] == query["invoice_id"] and item["stock_id"] == query["stock_id"]

@@ -28,6 +28,7 @@ from pymongo.errors import BulkWriteError, DuplicateKeyError, OperationFailure
 import seed_data
 from production_recipes import PREDEFINED_BLOCK_RECIPES
 from costs_math import calculate_production_cost
+from customer_statement import PERIOD_LABELS, build_statement, resolve_period
 from piecework_math import calculate_piecework
 from salary_math import (
     OVERTIME_HOURLY_RATE,
@@ -5380,6 +5381,71 @@ async def customer_summary(
             "open_orders": [o for o in orders if o.get("status") in OPEN_ORDER_STATUSES],
             "upcoming_deliveries": [d for d in dels if d.get("status") in ("Planned", "Assigned", "Ready")]}
 
+@api.get("/customers/{cid}/statement")
+async def customer_statement(
+    cid: str,
+    period: Literal[
+        "this_month", "previous_month", "last_3_months", "last_6_months", "this_year", "custom",
+    ] = "this_month",
+    start_date: Optional[str] = Query(None, max_length=10),
+    end_date: Optional[str] = Query(None, max_length=10),
+    user=Depends(get_current_user),
+):
+    """Read-only statement. The tenant-scoped `db` limits every query to the active company."""
+    customer = await db.customers.find_one({"id": cid}, {"_id": 0})
+    if not customer:
+        raise HTTPException(404, "Customer not found")
+    today = local_today()
+    try:
+        start, end = resolve_period(period, today, start_date, end_date)
+    except ValueError as error:
+        raise HTTPException(400, str(error))
+    invoices = await db.invoices.find(
+        {"customer_id": cid},
+        {
+            "_id": 0, "id": 1, "number": 1, "date": 1, "created_at": 1, "total": 1,
+            "amount_paid": 1, "status": 1, "archived": 1, "opening_balance": 1,
+            "invoice_type": 1, "reference": 1,
+            "items.qty": 1, "items.category": 1, "items.size": 1, "items.description": 1,
+        },
+    ).to_list(None)
+    invoice_ids = [invoice["id"] for invoice in invoices]
+    payments = await db.payments.find(
+        {"$or": [{"customer_id": cid}, {"invoice_id": {"$in": invoice_ids}}]},
+        {
+            "_id": 0, "id": 1, "amount": 1, "date": 1, "created_at": 1, "method": 1,
+            "reference": 1, "invoice_id": 1, "invoice_number": 1, "reversed": 1,
+            "archived": 1, "advance_payment": 1, "advance_allocation": 1,
+            "other_balance_payment": 1,
+        },
+    ).to_list(None)
+    settings = await db.settings.find_one({"id": "singleton"}, {"_id": 0}) or {}
+    statement = build_statement(customer, invoices, payments, start, end)
+    profile = next(
+        (item for item in COMPANY_PROFILES if item["id"] == active_company_id.get()), None,
+    )
+    return {
+        **statement,
+        "company": {
+            "name": (
+                settings.get("company_name")
+                or (profile or {}).get("name")
+                or seed_data.DEFAULT_SETTINGS["company_name"]
+            ),
+            "address": settings.get("address") or "",
+            "telephone": settings.get("telephone") or "",
+            "email": settings.get("email") or "",
+            "tax_number": settings.get("tax_number") or "",
+        },
+        "period": {
+            "key": period,
+            "label": PERIOD_LABELS[period],
+            "start_date": start.isoformat(),
+            "end_date": end.isoformat(),
+        },
+        "generated_on": today.isoformat(),
+    }
+
 # ---------------- Prices ----------------
 class PriceIn(BaseModel):
     zone: int
@@ -6223,6 +6289,7 @@ async def get_invoice(iid: str, user=Depends(get_current_user)):
     inv["payment_records"] = await listall("payments", {"invoice_id": iid}, ("created_at", -1), limit=None)
     inv["has_share_link"] = bool(await db.invoice_share_links.find_one({"invoice_id": iid}, {"_id": 1}))
     return invoice_for_user(inv, user)
+
 
 async def issue_invoice_share_link(iid, user):
     invoice = await db.invoices.find_one({"id": iid}, {"_id": 0})
@@ -20315,6 +20382,13 @@ def financial_payment_active_as_of(payment, as_of):
     return active, True
 
 
+def financial_invoice_is_standard_sale(invoice):
+    return (
+        invoice.get("invoice_type") != "express"
+        and not invoice.get("opening_balance")
+    )
+
+
 def financial_invoice_active_as_of(invoice, as_of):
     created_date = financial_record_date(invoice, "created_at")
     if created_date and created_date > as_of:
@@ -20411,7 +20485,7 @@ def historical_outstanding_as_of(invoices, payments, customers, as_of):
     known_total = Decimal("0")
     incomplete_count = len(payment_history_incomplete)
     for invoice in invoices:
-        if not invoice.get("id"):
+        if not invoice.get("id") or invoice.get("invoice_type") == "express":
             continue
         eligible, reliable = financial_invoice_active_as_of(invoice, as_of)
         if not reliable:
@@ -20754,7 +20828,8 @@ def build_financial_report(start, end, mode, *, invoices, payments, linked_payme
         if eligible:
             issued_invoices.append(invoice)
     sales_invoices = [
-        invoice for invoice in issued_invoices if not invoice.get("opening_balance")
+        invoice for invoice in issued_invoices
+        if financial_invoice_is_standard_sale(invoice)
     ]
     invoice_rows = []
     pending_rows = []
@@ -21576,7 +21651,7 @@ def dashboard_financial_totals(
         eligible, reliable = financial_invoice_active_as_of(invoice, end_date)
         if not reliable:
             sales_unverified_count += 1
-        if eligible and not invoice.get("opening_balance"):
+        if eligible and financial_invoice_is_standard_sale(invoice):
             invoice_total = financial_amount_value(invoice.get("total"))
             if invoice_total is None:
                 sales_unverified_count += 1
@@ -21966,6 +22041,8 @@ async def dashboard_all_time_invoice_totals(today):
             "archived": {"$ne": True},
             "status": {"$nin": ["draft", "void"]},
             "number": {"$exists": True, "$nin": [None, ""]},
+            "invoice_type": {"$ne": "express"},
+            "opening_balance": {"$ne": True},
         }},
         {"$lookup": {
             "from": "payments",

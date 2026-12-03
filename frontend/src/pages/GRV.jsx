@@ -9,7 +9,13 @@ import { useAuth } from "@/context/AuthContext";
 import { api, apiError } from "@/lib/api";
 import { fmtDate, fmtMoney, today } from "@/lib/format";
 import { companyProfileName } from "@/lib/company";
-import { grvLineCalculations, grvTotals, parseGrvDecimal, updateGrvReceivedQuantity } from "@/lib/grv.mjs";
+import {
+  grvLineCalculations,
+  grvTotals,
+  parseGrvDecimal,
+  rawMaterialLineValue,
+  updateGrvReceivedQuantity,
+} from "@/lib/grv.mjs";
 import { Badge, Btn, Card, Empty, Input, Modal, PageHeader, Select, Textarea } from "@/components/common";
 import BarcodeScanner from "@/components/BarcodeScanner";
 
@@ -63,15 +69,51 @@ const blankGRV = () => ({
   warehouse: "", notes: "", items: [blankLine()], vat_rate: 0, freight_cost: 0,
   purpose: "selling", is_chemical: false,
 });
-const lineValue = (line) => grvLineCalculations(line).subtotal;
-const lineDisplayValue = (line) => String(line.unit || "").trim().toUpperCase() === "KGR"
-  ? lineValue(line)
-  : (line.total_value ?? lineValue(line));
-const savedGrvTotals = (grv) => grvTotals(
+const isNonChemicalRawGRV = (grv) => (
+  grv?.purpose === "raw_material" && !grv?.is_chemical
+);
+const isNonChemicalRawLine = (line, grv) => (
+  isNonChemicalRawGRV(grv)
+  && String(line?.category || "").trim().toLowerCase() !== "chemical"
+);
+const hasValidOfficialTotal = (grv) => (
+  grv?.total_including_vat != null
+  && String(grv.total_including_vat).trim() !== ""
+  && Number.isFinite(Number(grv.total_including_vat))
+  && Number(grv.total_including_vat) >= 0
+);
+const lineValue = (line, grv) => isNonChemicalRawLine(line, grv)
+  ? rawMaterialLineValue(line)
+  : grvLineCalculations(line).subtotal;
+const lineDisplayValue = (line, grv) => isNonChemicalRawLine(line, grv)
+  ? (line.total_value ?? rawMaterialLineValue(line))
+  : String(line.unit || "").trim().toUpperCase() === "KGR"
+    ? lineValue(line, grv)
+    : (line.total_value ?? lineValue(line, grv));
+const savedGrvTotals = (grv) => {
+  const totals = grvTotals(
+    grv.items || [],
+    grv.vat_rate || 0,
+    grv.freight_cost || 0,
+    grv,
+  );
+  return {
+    ...totals,
+    total: hasValidOfficialTotal(grv) ? Number(grv.total_including_vat) : null,
+  };
+};
+const draftGrvTotals = (grv) => grvTotals(
   grv.items || [],
   grv.vat_rate || 0,
   grv.freight_cost || 0,
-  grv,
+  isNonChemicalRawGRV(grv)
+    ? {
+      subtotal_accepted_value: (grv.items || []).reduce(
+        (total, line) => total + lineValue(line, grv),
+        0,
+      ),
+    }
+    : {},
 );
 const stockItemLabel = (item) => [item.size, item.product].filter(Boolean).join(" ");
 const intercompanyInvoiceItems = (invoice) => (invoice?.items || [])
@@ -201,7 +243,7 @@ async function downloadGRVPdf(grv, companyName, settings = {}) {
       fmtMoney(line.unit_cost || 0),
       line.sale_price_zone_1 == null ? "-" : fmtMoney(line.sale_price_zone_1),
       ...(showZone2 ? [line.sale_price_zone_2 == null ? "-" : fmtMoney(line.sale_price_zone_2)] : []),
-      fmtMoney(lineDisplayValue(line)),
+      fmtMoney(lineDisplayValue(line, grv)),
     ];
     values.forEach((value, index) => addText(
       String(value),
@@ -227,7 +269,14 @@ async function downloadGRVPdf(grv, companyName, settings = {}) {
   addText(`VAT (${Number(grv.vat_rate || 0)}%): ${fmtMoney(totals.vatAmount)}`, right, y, { align: "right" });
   y += 6;
   pdf.setFont("helvetica", "bold");
-  addText(`Total including VAT: ${fmtMoney(totals.total)}`, right, y, { align: "right" });
+  addText(
+    totals.total == null
+      ? "Total including VAT: MANUAL REVIEW REQUIRED"
+      : `Total including VAT: ${fmtMoney(totals.total)}`,
+    right,
+    y,
+    { align: "right" },
+  );
   y += 9;
   pdf.setFont("helvetica", "normal");
   pdf.setFontSize(9);
@@ -435,7 +484,11 @@ export default function GRV() {
   };
 
   const totalValue = useMemo(
-    () => (records || []).reduce((sum, grv) => sum + savedGrvTotals(grv).total, 0),
+    () => (records || []).reduce((sum, grv) => sum + (savedGrvTotals(grv).total ?? 0), 0),
+    [records],
+  );
+  const manualReviewTotalCount = useMemo(
+    () => (records || []).filter((grv) => !hasValidOfficialTotal(grv)).length,
     [records],
   );
   const selectableGRVs = useMemo(
@@ -444,7 +497,9 @@ export default function GRV() {
   );
   const selectedCorrectableGRVs = useMemo(
     () => (records || []).filter((grv) => (
-      selectedGRVIds.includes(grv.id) && CORRECTABLE_GRV_STATUSES.has(grv.status)
+      selectedGRVIds.includes(grv.id)
+      && CORRECTABLE_GRV_STATUSES.has(grv.status)
+      && hasValidOfficialTotal(grv)
     )),
     [records, selectedGRVIds],
   );
@@ -708,21 +763,41 @@ export default function GRV() {
 
   const recalculateAllGRVTotals = async () => {
     if (recalculatingTotals) return;
-    if (!window.confirm(
-      "Recalculate totals for every GRV in the active company? This updates saved line values, freight, VAT, and totals only; it does not change stock, purchase orders, or GRV statuses.",
-    )) return;
     setRecalculatingTotals(true);
     try {
-      const result = await api.post("/grvs/recalculate-totals", {});
-      const count = Number(result.recalculated_grvs || 0);
+      const result = await api.post("/grvs/recalculate-raw-material-values/preview", {});
+      setRawValuePreview(result);
+    } catch (error) {
+      toast.error(`Could not preview Raw Material Values: ${apiError(error)}`);
+    } finally {
+      setRecalculatingTotals(false);
+    }
+  };
+
+  const confirmRawMaterialValueRecalculation = async () => {
+    if (!rawValuePreview?.change_count || applyingRawValueChanges) return;
+    setApplyingRawValueChanges(true);
+    try {
+      const result = await api.post("/grvs/recalculate-raw-material-values/confirm", {
+        company_profile_id: rawValuePreview.company_profile_id || companyId,
+        items: rawValuePreview.items
+          .filter((item) => item.change_required)
+          .map(({ grv_id, line_index, previous_value, new_value }) => ({
+            grv_id,
+            line_index,
+            previous_value,
+            new_value,
+          })),
+      });
+      setRawValuePreview(null);
       toast.success(
-        `${count} GRV${count === 1 ? "" : "s"} recalculated. Stock and GRV statuses were not changed.`,
+        `${result.recalculated_lines} Raw Material Value${result.recalculated_lines === 1 ? "" : "s"} recalculated. Chemical GRVs, quantities, unit costs, and official totals were not changed.`,
       );
       await refresh();
     } catch (error) {
-      toast.error(`Could not recalculate GRV totals: ${apiError(error)}`);
+      toast.error(`Could not save Raw Material Value changes: ${apiError(error)}`);
     } finally {
-      setRecalculatingTotals(false);
+      setApplyingRawValueChanges(false);
     }
   };
 
@@ -885,9 +960,9 @@ export default function GRV() {
 
   const startEditingTotal = () => {
     if (!viewTarget || !canEditGRVTotal) return;
-    setTotalDraft(String(
-      viewTarget.total_including_vat_override ?? savedGrvTotals(viewTarget).total,
-    ));
+    setTotalDraft(hasValidOfficialTotal(viewTarget)
+      ? String(viewTarget.total_including_vat_override ?? viewTarget.total_including_vat)
+      : "");
     setEditingTotal(true);
   };
 
@@ -1042,7 +1117,10 @@ export default function GRV() {
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3">
           <div>
             <h2 className="font-semibold text-slate-800">GRV Register</h2>
-            <p className="text-xs text-slate-500">Accepted GRV value including VAT in this view: {fmtMoney(totalValue)}</p>
+            <p className="text-xs text-slate-500">
+              Official GRV totals including VAT: {fmtMoney(totalValue)}
+              {manualReviewTotalCount > 0 && ` · ${manualReviewTotalCount} require manual review`}
+            </p>
           </div>
           <div className="flex items-center gap-3">
             {canDeleteGRVs && selectedCorrectableGRVs.length > 0 && <Btn
@@ -1065,7 +1143,7 @@ export default function GRV() {
               {recalculatingTotals
                 ? <LoaderCircle size={15} className="animate-spin" />
                 : <RefreshCw size={15} />}
-              {recalculatingTotals ? "Recalculating..." : "Recalculate all GRV totals"}
+              {recalculatingTotals ? "Preparing preview..." : "Recalculate Raw Material Values"}
             </Btn>}
             {canDeleteGRVs && selectedGRVIds.length > 0 && <Btn
               variant="danger"
@@ -1134,7 +1212,11 @@ export default function GRV() {
                     <td className="px-4 py-3">{grv.supplier_name || "-"}</td>
                     <td className="px-4 py-3"><span className="block">{grv.purchase_order_reference || "Standalone"}</span><span className="text-xs text-slate-500">{grv.delivery_note_number || "No delivery note"}</span></td>
                     <td className="px-4 py-3 text-right font-mono">{grv.items?.length || 0}</td>
-                    <td className="px-4 py-3 text-right font-mono">{fmtMoney(value)}</td>
+                    <td className="px-4 py-3 text-right font-mono">
+                      {value == null
+                        ? <Badge cls="border-amber-200 bg-amber-50 text-amber-800">Manual review</Badge>
+                        : fmtMoney(value)}
+                    </td>
                     <td className="px-4 py-3"><Badge cls={STATUS_STYLE[grv.status] || STATUS_STYLE.draft}>{statusLabel(grv.status)}</Badge></td>
                     <td className="sticky right-0 z-10 min-w-[240px] bg-white px-4 py-3 group-hover:bg-slate-50">
                       <div className="flex flex-wrap items-center justify-end gap-1.5">
@@ -1514,7 +1596,7 @@ export default function GRV() {
                           data-testid={`grv-quick-${key}-${index}`} />
                       </td>
                     ))}
-                    <td className="p-2 text-right font-mono font-semibold">{fmtMoney(lineValue(line))}</td>
+                    <td className="p-2 text-right font-mono font-semibold">{fmtMoney(lineValue(line, draft))}</td>
                     <td className="p-2"><button type="button" onClick={() => removeLine(index)} className="text-xs text-red-700 hover:underline">Remove</button></td>
                   </> : <>
                     {[
@@ -1551,7 +1633,7 @@ export default function GRV() {
                       {draft.is_chemical && <span className="block text-[10px] text-slate-500">
                         {grvLineCalculations(line).containerCount} × {grvLineCalculations(line).containerCapacity} = {grvLineCalculations(line).totalQuantity} {line.unit || "units"}
                       </span>}
-                      {fmtMoney(lineValue(line))}
+                      {fmtMoney(lineValue(line, draft))}
                     </td>
                     <td className="p-2"><button type="button" onClick={() => removeLine(index)} className="text-xs text-red-700 hover:underline">Remove</button></td>
                   </>}
@@ -1579,7 +1661,7 @@ export default function GRV() {
               ))}
             </select>}
           {(() => {
-            const totals = grvTotals(draft.items, draft.vat_rate, draft.freight_cost);
+            const totals = draftGrvTotals(draft);
             return <div className="ml-auto max-w-sm space-y-1 rounded-md border border-border bg-slate-50 p-3 text-sm" data-testid="grv-total-preview">
               <p className="flex justify-between gap-6"><span>Subtotal (accepted value)</span><span className="font-mono">{fmtMoney(totals.subtotal)}</span></p>
               <p className="flex justify-between gap-6"><span>Freight Cost</span><span className="font-mono">{fmtMoney(totals.freightAmount)}</span></p>
@@ -1629,7 +1711,7 @@ export default function GRV() {
                     {viewTarget.is_chemical && <span className="block text-[10px] text-slate-500">
                       {line.container_count ?? line.accepted_quantity ?? 0} containers × {line.container_capacity ?? line.size ?? 0} = {line.total_quantity ?? grvLineCalculations(line).totalQuantity} {line.unit || "units"}
                     </span>}
-                    {fmtMoney(lineDisplayValue(line))}
+                    {fmtMoney(lineDisplayValue(line, viewTarget))}
                   </td>
                 </tr>
               ))}</tbody>
@@ -1659,7 +1741,7 @@ export default function GRV() {
                             onClick={() => saveTotalOverride(totalDraft)}
                             data-testid="grv-save-total-override"
                           >{savingTotal ? "Saving..." : "Save"}</Btn>
-                          {viewTarget.total_including_vat_override != null && (
+                          {viewTarget.total_including_vat_override != null && hasValidOfficialTotal(viewTarget) && (
                             <Btn
                               type="button"
                               variant="outline"
@@ -1687,10 +1769,14 @@ export default function GRV() {
                           title="Click to edit total including VAT"
                           data-testid="grv-edit-total-override"
                         >
-                          {fmtMoney(savedGrvTotals(viewTarget).total)}
+                          {savedGrvTotals(viewTarget).total == null
+                            ? "Manual review required"
+                            : fmtMoney(savedGrvTotals(viewTarget).total)}
                           <Pencil size={14} className="text-slate-500" />
                         </button>
-                      ) : fmtMoney(savedGrvTotals(viewTarget).total)
+                      ) : savedGrvTotals(viewTarget).total == null
+                        ? "Manual review required"
+                        : fmtMoney(savedGrvTotals(viewTarget).total)
                     )}
                   </td>
                 </tr>
@@ -1701,6 +1787,106 @@ export default function GRV() {
           <div className="flex justify-end gap-2">
             <Btn variant="outline" onClick={() => exportPdf(viewTarget)}><Download size={15} /> PDF</Btn>
             <Btn onClick={closeGRVView}>Close</Btn>
+          </div>
+        </div>}
+      </Modal>
+
+      <Modal
+        open={!!rawValuePreview}
+        onClose={() => !applyingRawValueChanges && setRawValuePreview(null)}
+        title="Review Raw Material Value recalculation"
+        wide
+      >
+        {rawValuePreview && <div className="space-y-4">
+          <div className="rounded-md border border-blue-200 bg-blue-50 p-3 text-sm text-blue-900">
+            Value is calculated as <b>Accepted Quantity × Unit Cost</b> for non-chemical Raw Materials.
+            Size and Chemical container conversions are not applied. Chemical GRVs and all official
+            Total Including VAT amounts remain unchanged.
+          </div>
+          {!!rawValuePreview.manual_review_grvs?.length && <div
+            className="space-y-2 rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900"
+            role="alert"
+            data-testid="grv-value-manual-review"
+          >
+            <p className="font-semibold">
+              {rawValuePreview.manual_review_grvs.length} GRV(s) require manual review.
+              No accounting total will be generated for them.
+            </p>
+            <ul className="list-inside list-disc">
+              {rawValuePreview.manual_review_grvs.map((item) => (
+                <li key={item.grv_id}>
+                  {item.grv_number}: {item.reasons.join("; ")}
+                </li>
+              ))}
+            </ul>
+          </div>}
+          <p className="text-sm text-slate-600">
+            {rawValuePreview.change_count} Value change(s) · {rawValuePreview.items.length} valid line(s) reviewed.
+          </p>
+          <div className="max-h-[48vh] overflow-auto rounded-lg border border-border">
+            <table className="w-full text-sm">
+              <thead className="sticky top-0 bg-slate-50 text-left text-xs text-slate-500">
+                <tr>
+                  <th className="px-3 py-2">GRV / product</th>
+                  <th className="px-3 py-2 text-right">Accepted</th>
+                  <th className="px-3 py-2 text-right">Unit Cost</th>
+                  <th className="px-3 py-2 text-right">Previous Value</th>
+                  <th className="px-3 py-2 text-right">New Value</th>
+                  <th className="px-3 py-2 text-right">Difference</th>
+                  <th className="px-3 py-2">Accounting total</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rawValuePreview.items.map((item) => (
+                  <tr
+                    key={`${item.grv_id}-${item.line_index}`}
+                    className="border-t border-border/60"
+                    data-testid={`grv-value-preview-${item.grv_id}-${item.line_index}`}
+                  >
+                    <td className="px-3 py-2">
+                      <span className="block font-semibold">{item.grv_number}</span>
+                      <span className="text-xs text-slate-500">
+                        {[item.product, item.size, item.unit].filter(Boolean).join(" · ") || "Raw Material"}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2 text-right font-mono">{item.accepted_quantity} {item.unit}</td>
+                    <td className="px-3 py-2 text-right font-mono">{fmtMoney(item.unit_cost)}</td>
+                    <td className="px-3 py-2 text-right font-mono">{fmtMoney(item.previous_value)}</td>
+                    <td className="px-3 py-2 text-right font-mono">{fmtMoney(item.new_value)}</td>
+                    <td className={`px-3 py-2 text-right font-mono ${item.difference ? "font-semibold text-red-700" : "text-slate-400"}`}>
+                      {fmtMoney(item.difference)}
+                    </td>
+                    <td className="px-3 py-2">
+                      {item.official_total_valid
+                        ? "Valid total retained"
+                        : <span className="font-semibold text-amber-800">Manual review</span>}
+                    </td>
+                  </tr>
+                ))}
+                {!rawValuePreview.items.length && <tr>
+                  <td colSpan={7} className="px-3 py-6 text-center text-slate-500">
+                    No valid non-chemical Raw Material lines are available for recalculation.
+                  </td>
+                </tr>}
+              </tbody>
+            </table>
+          </div>
+          <div className="flex flex-wrap justify-end gap-2">
+            <Btn
+              type="button"
+              variant="outline"
+              onClick={() => setRawValuePreview(null)}
+              disabled={applyingRawValueChanges}
+              data-testid="grv-value-recalculation-cancel"
+            >Cancel</Btn>
+            <Btn
+              type="button"
+              onClick={confirmRawMaterialValueRecalculation}
+              disabled={!rawValuePreview.change_count || applyingRawValueChanges}
+              data-testid="grv-value-recalculation-confirm"
+            >
+              {applyingRawValueChanges ? "Saving Values..." : `Confirm ${rawValuePreview.change_count} Value change(s)`}
+            </Btn>
           </div>
         </div>}
       </Modal>

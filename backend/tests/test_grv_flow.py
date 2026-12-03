@@ -14,6 +14,10 @@ def _matches(document, query):
             if not any(_matches(document, clause) for clause in expected):
                 return False
             continue
+        if key == "$and":
+            if not all(_matches(document, clause) for clause in expected):
+                return False
+            continue
         actual = document.get(key)
         if isinstance(expected, dict):
             if "$exists" in expected and (key in document) != expected["$exists"]:
@@ -659,67 +663,102 @@ def test_confirmed_raw_material_grv_edit_applies_inventory_difference(monkeypatc
     assert correction["direction"] == -1
 
 
-def test_owner_can_recalculate_saved_grv_totals_without_touching_inventory_or_status(monkeypatch):
+def test_raw_material_value_preview_and_confirmation_only_update_values(monkeypatch):
     fake_db = FakeDatabase()
-    fake_db.grvs.documents = [{
-        "id": "grv-legacy",
-        "grv_number": "GRV-LEGACY",
+    incorrect_raw = {
+        "id": "grv-raw-glue",
+        "grv_number": "GRV-RAW-GLUE",
+        "purpose": "raw_material",
+        "is_chemical": False,
         "status": "completed",
-        "updated_at": "2026-11-01T10:00:00+00:00",
         "items": [{
-            "accepted_quantity": 12,
-            "container_count": 12,
-            "size": "270",
-            "unit": "KG",
-            "unit_cost": 16,
-            "total_value": 192,
+            "product": "Glue",
+            "category": "Glue",
+            "size": "20",
+            "unit": "KGR",
+            "accepted_quantity": 20,
+            "actual_received_quantity": 20,
+            "container_count": 20,
+            "container_capacity": 20,
+            "total_quantity": 400,
+            "unit_cost": 1050,
+            "total_value": 420000,
         }],
-        "freight_cost": 10500,
+        "total_including_vat": 500000,
+        "freight_cost": 120,
         "vat_rate": 15,
-    }]
-    _install_fake_grv_dependencies(monkeypatch, fake_db)
-    owner = {
-        "id": "owner-1",
-        "email": "owner@example.test",
-        "_active_company_id": "test-company",
-        "_active_role": "owner",
+        "audit": [],
     }
-
-    result = asyncio.run(server.recalculate_all_grv_totals(owner))
-
-    saved = fake_db.grvs.documents[0]
-    assert result == {
-        "recalculated_grvs": 1,
-        "total_including_vat": 71691,
-        "inventory_changed": False,
-        "statuses_changed": False,
+    correct_raw = {
+        "id": "grv-raw-fabric",
+        "grv_number": "GRV-RAW-FABRIC",
+        "purpose": "raw_material",
+        "is_chemical": False,
+        "items": [{
+            "product": "Fabric",
+            "category": "Fabric",
+            "unit": "pcs",
+            "accepted_quantity": 4,
+            "unit_cost": 2.005,
+            "total_value": 8.02,
+        }],
+        "total_including_vat": 8.02,
+        "audit": [],
     }
-    assert saved["items"][0]["total_value"] == 51840
-    assert saved["subtotal_accepted_value"] == 51840
-    assert saved["taxable_subtotal"] == 62340
-    assert saved["vat_amount"] == 9351
-    assert saved["total_including_vat"] == 71691
-    assert saved["status"] == "completed"
-    assert saved["updated_at"] == "2026-11-01T10:00:00+00:00"
-    assert fake_db.stock_movements.documents == []
-
-
-def test_grv_totals_recalculation_validates_every_record_before_writing(monkeypatch):
-    fake_db = FakeDatabase()
+    missing_total_raw = {
+        "id": "grv-raw-no-total",
+        "grv_number": "GRV-RAW-NO-TOTAL",
+        "purpose": "raw_material",
+        "is_chemical": False,
+        "items": [{
+            "product": "Plastic",
+            "category": "Plastic Rolls",
+            "unit": "L",
+            "accepted_quantity": 3,
+            "unit_cost": 2,
+            "total_value": 12,
+        }],
+        "audit": [],
+    }
+    chemical = {
+        "id": "grv-chemical",
+        "grv_number": "GRV-CHEMICAL",
+        "purpose": "raw_material",
+        "is_chemical": True,
+        "items": [{
+            "product": "Chemical",
+            "category": "Chemical",
+            "unit": "KGR",
+            "accepted_quantity": 20,
+            "container_capacity": 20,
+            "unit_cost": 1050,
+            "total_value": 420000,
+        }],
+        "total_including_vat": 500000,
+        "audit": [],
+    }
+    selling = {
+        "id": "grv-selling",
+        "grv_number": "GRV-SELLING",
+        "purpose": "selling",
+        "items": [{
+            "accepted_quantity": 20,
+            "unit": "KGR",
+            "container_capacity": 20,
+            "unit_cost": 1050,
+            "total_value": 420000,
+        }],
+        "total_including_vat": 500000,
+    }
     fake_db.grvs.documents = [
-        {
-            "id": "grv-valid",
-            "status": "completed",
-            "items": [{"accepted_quantity": 1, "unit_cost": 10, "total_value": 10}],
-            "total_including_vat": 999,
-        },
-        {
-            "id": "grv-invalid",
-            "status": "completed",
-            "items": [{"accepted_quantity": 1, "unit_cost": "invalid", "total_value": 10}],
-        },
+        incorrect_raw, correct_raw, missing_total_raw, chemical, selling,
     ]
     _install_fake_grv_dependencies(monkeypatch, fake_db)
+    monkeypatch.setattr(
+        server,
+        "tenant_database",
+        lambda _client, _base_db, _company_id: fake_db,
+    )
     owner = {
         "id": "owner-1",
         "email": "owner@example.test",
@@ -727,24 +766,77 @@ def test_grv_totals_recalculation_validates_every_record_before_writing(monkeypa
         "_active_role": "owner",
     }
 
+    original_chemical = deepcopy(chemical)
+    original_selling = deepcopy(selling)
+    preview = asyncio.run(server.preview_raw_material_grv_value_recalculation(owner))
+    assert preview["company_profile_id"] == "test-company"
+    assert preview["change_count"] == 2
+    assert {item["grv_id"] for item in preview["items"]} == {
+        "grv-raw-glue", "grv-raw-fabric", "grv-raw-no-total",
+    }
+    glue_preview = next(item for item in preview["items"] if item["grv_id"] == "grv-raw-glue")
+    assert (glue_preview["previous_value"], glue_preview["new_value"], glue_preview["difference"]) == (
+        420000, 21000, -399000,
+    )
+    assert not next(item for item in preview["items"] if item["grv_id"] == "grv-raw-fabric")["change_required"]
+    assert preview["manual_review_grvs"] == [{
+        "grv_id": "grv-raw-no-total",
+        "grv_number": "GRV-RAW-NO-TOTAL",
+        "reasons": ["Missing or invalid Total Including VAT"],
+    }]
+    assert fake_db.grvs.documents[0]["items"][0]["total_value"] == 420000
+
+    confirm_body = server.GRVRawValueRecalculationIn(items=[
+        server.GRVRawValueRecalculationItemIn(
+            grv_id=item["grv_id"],
+            line_index=item["line_index"],
+            previous_value=item["previous_value"],
+            new_value=item["new_value"],
+        )
+        for item in preview["items"] if item["change_required"]
+    ], company_profile_id=preview["company_profile_id"])
+    result = asyncio.run(server.confirm_raw_material_grv_value_recalculation(confirm_body, owner))
+
+    saved_glue = fake_db.grvs.documents[0]
+    saved_missing_total = fake_db.grvs.documents[2]
+    assert result["recalculated_lines"] == 2
+    assert result["manual_review_grvs"] == ["GRV-RAW-NO-TOTAL"]
+    assert saved_glue["items"][0]["total_value"] == 21000
+    assert saved_glue["items"][0]["actual_received_quantity"] == 20
+    assert saved_glue["items"][0]["accepted_quantity"] == 20
+    assert saved_glue["items"][0]["unit_cost"] == 1050
+    assert saved_glue["items"][0]["total_quantity"] == 400
+    assert saved_glue["total_including_vat"] == 500000
+    assert saved_glue["freight_cost"] == 120
+    assert saved_glue["vat_rate"] == 15
+    assert saved_missing_total["items"][0]["total_value"] == 6
+    assert "total_including_vat" not in saved_missing_total
+    assert len(saved_glue["audit"]) == 1
+    assert saved_glue["audit"][0]["by"] == owner["email"]
+    assert saved_glue["audit"][0]["changes"][0]["previous_value"] == 420000
+    assert saved_glue["audit"][0]["changes"][0]["new_value"] == 21000
+    assert fake_db.grvs.documents[3] == original_chemical
+    assert fake_db.grvs.documents[4] == original_selling
+    assert fake_db.stock_movements.documents == []
+    repeated_preview = asyncio.run(server.preview_raw_material_grv_value_recalculation(owner))
+    assert repeated_preview["change_count"] == 0
     with pytest.raises(HTTPException) as error:
-        asyncio.run(server.recalculate_all_grv_totals(owner))
-
-    assert error.value.status_code == 422
-    assert fake_db.grvs.documents[0]["total_including_vat"] == 999
+        asyncio.run(server.confirm_raw_material_grv_value_recalculation(confirm_body, owner))
+    assert error.value.status_code == 409
 
 
-def test_only_company_owners_can_recalculate_grv_totals(monkeypatch):
+def test_only_company_owners_can_preview_raw_material_value_changes(monkeypatch):
     fake_db = FakeDatabase()
     fake_db.grvs.documents = [{
         "id": "grv-legacy",
+        "purpose": "raw_material",
         "status": "completed",
         "items": [{"accepted_quantity": 1, "unit_cost": 10, "total_value": 10}],
     }]
     _install_fake_grv_dependencies(monkeypatch, fake_db)
 
     with pytest.raises(HTTPException) as error:
-        asyncio.run(server.recalculate_all_grv_totals({
+        asyncio.run(server.preview_raw_material_grv_value_recalculation({
             "id": "admin-1",
             "email": "admin@example.test",
             "_active_company_id": "test-company",
@@ -752,7 +844,73 @@ def test_only_company_owners_can_recalculate_grv_totals(monkeypatch):
         }))
 
     assert error.value.status_code == 403
-    assert "total_including_vat" not in fake_db.grvs.documents[0]
+
+
+def test_raw_value_recalculation_is_scoped_to_active_company(monkeypatch):
+    fake_db = FakeDatabase()
+    company_a = {
+        "id": "grv-company-a",
+        "company_id": "company-a",
+        "purpose": "raw_material",
+        "is_chemical": False,
+        "items": [{"accepted_quantity": 2, "unit": "kg", "unit_cost": 5, "total_value": 20}],
+        "total_including_vat": 20,
+    }
+    company_b = {
+        "id": "grv-company-b",
+        "company_id": "company-b",
+        "purpose": "raw_material",
+        "is_chemical": False,
+        "items": [{"accepted_quantity": 3, "unit": "pcs", "unit_cost": 7, "total_value": 63}],
+        "total_including_vat": 63,
+    }
+    fake_db.grvs.documents = [company_a, company_b]
+    _install_fake_grv_dependencies(monkeypatch, fake_db)
+    monkeypatch.setattr(
+        server,
+        "tenant_database",
+        lambda _client, _base_db, company_id: server.ScopedDatabase(
+            None, fake_db, company_id,
+        ),
+    )
+    company_token = server.active_company_id.set("company-b")
+    owner = {
+        "id": "owner-a",
+        "email": "owner-a@example.test",
+        "_active_company_id": "company-a",
+        "_active_role": "owner",
+    }
+    try:
+        preview = asyncio.run(server.preview_raw_material_grv_value_recalculation(owner))
+        assert preview["company_profile_id"] == "company-a"
+        assert {item["grv_id"] for item in preview["items"]} == {"grv-company-a"}
+        mismatched_request = server.GRVRawValueRecalculationIn(items=[
+            server.GRVRawValueRecalculationItemIn(
+                grv_id="grv-company-a",
+                line_index=0,
+                previous_value=20,
+                new_value=10,
+            ),
+        ], company_profile_id="company-b")
+        with pytest.raises(HTTPException) as mismatch_error:
+            asyncio.run(server.confirm_raw_material_grv_value_recalculation(mismatched_request, owner))
+        assert mismatch_error.value.status_code == 409
+        request = server.GRVRawValueRecalculationIn(items=[
+            server.GRVRawValueRecalculationItemIn(
+                grv_id="grv-company-a",
+                line_index=0,
+                previous_value=20,
+                new_value=10,
+            ),
+        ], company_profile_id=preview["company_profile_id"])
+        asyncio.run(server.confirm_raw_material_grv_value_recalculation(request, owner))
+        assert fake_db.grvs.documents[0]["items"][0]["total_value"] == 10
+        assert fake_db.grvs.documents[1]["items"][0]["total_value"] == 63
+    finally:
+        server.active_company_id.reset(company_token)
+
+    assert fake_db.grvs.documents[0]["items"][0]["total_value"] == 10
+    assert fake_db.grvs.documents[1] == company_b
 
 
 def test_global_owner_can_override_and_reset_grv_total_only_in_superiqfoam(monkeypatch):

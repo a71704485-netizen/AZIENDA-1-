@@ -1,5 +1,6 @@
 function formatMoney(value) {
-  return `R ${Number(value || 0).toLocaleString("en-ZA", {
+  if (value == null) return "Unavailable";
+  return `R ${Number(value).toLocaleString("en-ZA", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
@@ -24,7 +25,7 @@ export function buildFinancialReportPdfData(report) {
     throw new Error("Financial report data is not available.");
   }
   const { summary, transactions } = report;
-  const sales = Number(summary.total_invoices) || 0;
+  const sales = summary.total_invoices == null ? null : Number(summary.total_invoices);
   const expenseGroups = new Map();
   (transactions.expenses || []).forEach((expense) => {
     const category = String(expense.category || "Other / Uncategorised").trim() || "Other / Uncategorised";
@@ -33,7 +34,11 @@ export function buildFinancialReportPdfData(report) {
   const expenses = [...expenseGroups]
     .map(([category, amount]) => ({ category, amount }))
     .sort((a, b) => a.category.localeCompare(b.category));
-  const profit = summary.final_profit == null ? null : Number(summary.final_profit);
+  const profit = (summary.actual_profit ?? summary.owner_actual_profit ?? summary.final_profit) == null
+    ? null
+    : Number(summary.actual_profit ?? summary.owner_actual_profit ?? summary.final_profit);
+  const profitMargin = summary.owner_profit_margin ?? summary.profit_margin;
+  const totalExpenses = summary.total_expenses ?? summary.expenses;
   const stockValue = summary.stock_value_zone2 == null ? null : Number(summary.stock_value_zone2);
   const chemicalValue = summary.chemical_stock_value == null ? null : Number(summary.chemical_stock_value);
   const stockValueLabel = summary.stock_value_zone2_status === "restricted"
@@ -53,25 +58,25 @@ export function buildFinancialReportPdfData(report) {
       { label: "TOTAL INVOICED / SALES", value: formatMoney(summary.total_invoices) },
       { label: "TOTAL PAYMENTS RECEIVED", value: formatMoney(summary.payments_received) },
       { label: "OUTSTANDING BALANCES", value: formatMoney(summary.pending_payments) },
-      { label: "TOTAL EXPENSES", value: formatMoney(summary.expenses) },
+      { label: "TOTAL EXPENSES", value: formatMoney(totalExpenses) },
       { label: "ZONE 2 STOCK VALUE", value: stockValueLabel },
       { label: "CHEMICAL INVENTORY VALUE · ZAR", value: chemicalValueLabel },
-      { label: "ESTIMATED PROFIT", value: profit == null ? "Unavailable" : formatMoney(profit) },
-      { label: "PROFIT MARGIN · OF SALES", value: summary.profit_margin == null
+      { label: "OWNER-DEFINED ACTUAL PROFIT", value: profit == null ? "Unavailable" : formatMoney(profit) },
+      { label: "OWNER-DEFINED PROFIT MARGIN", value: profitMargin == null
         ? (profit == null || sales <= 0 ? "—" : percentage(profit, sales))
-        : `${Number(summary.profit_margin).toLocaleString("en-ZA", { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%` },
+        : `${Number(profitMargin).toLocaleString("en-ZA", { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%` },
     ],
     overview: [
       { label: "Sales · standard + Express invoices", amount: summary.total_invoices },
       { label: "Total Payments Received", amount: summary.payments_received },
       { label: "Outstanding Balances · all issued invoices", amount: summary.pending_payments },
-      { label: "Current Zone 2 Stock Value", amount: stockValue, amountText: stockValueLabel },
+      { label: "Current Zone 2 Stock Value at Selling Price", amount: stockValue, amountText: stockValueLabel },
       { label: "Business Expenses", amount: summary.expenses },
       { label: "Buyings", amount: summary.buyings },
       { label: "Calculated Salaries", amount: summary.salaries },
       { label: "Accepted GRV Costs", amount: summary.grv },
       { label: "Chemical Inventory Value · ZAR (separate)", amount: chemicalValue, amountText: chemicalValueLabel },
-      { label: "Estimated Company Profit", amount: profit },
+      { label: "Owner-Defined Actual Profit", amount: profit },
     ].map((row) => ({
       ...row,
       percent: row.amount == null ? "—" : percentage(Number(row.amount) || 0, sales),
@@ -84,8 +89,8 @@ export function buildFinancialReportPdfData(report) {
     })),
     chart: [
       { label: "Total Sales", value: sales, color: [38, 76, 125] },
-      { label: "Total Expenses", value: Number(summary.expenses) || 0, color: [208, 170, 83] },
-      { label: "Estimated Profit", value: profit || 0, color: [105, 151, 79] },
+      { label: "Total Expenses", value: Number(totalExpenses) || 0, color: [208, 170, 83] },
+      { label: "Owner-Defined Actual Profit", value: profit, color: [105, 151, 79] },
     ],
     notes: report.accounting_notes || [],
     profitAvailable: profit != null,

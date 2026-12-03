@@ -63,7 +63,6 @@ export default function Stock() {
   const reportsTriggerRef = useRef(null);
   const stockUpdatesMenuRef = useRef(null);
   const reportsMenuRef = useRef(null);
-  const [valueZone, setValueZone] = useState(1);
   const canManagePcsOut = isSuperIqFoam && user?.is_primary_owner && user?.is_owner;
 
   const loadMovements = () => loadListRequest({
@@ -148,6 +147,9 @@ export default function Stock() {
       drawStockRangeReportPdf(pdf, PRODUCT_RANGE_SECTIONS, {
         blank,
         getQuantity: getRangeReportQuantity,
+        zoneValues: !blank && canViewStockCosts
+          ? { 1: getStockValueTotal(1), 2: getStockValueTotal(2) }
+          : null,
       });
       pdf.save(blank ? "superiqfoam-stock-calculation-sheet.pdf" : "superiqfoam-current-stock.pdf");
       toast.success(blank ? "Stock calculation sheet downloaded" : "Current stock PDF downloaded");
@@ -923,23 +925,26 @@ export default function Stock() {
                     <p className="text-xs text-slate-500 font-semibold">Strong Boy Total</p>
                     <p className="text-lg font-mono font-bold text-slate-800">{getTotalsByCategory()[normalizeStockLabel(canonicalStockProduct("Strong Boy"))] || 0}</p>
                   </div>
-                  {canViewStockCosts && (() => {
-                    const value = getStockValueTotal(valueZone);
-                    return (
-                      <div className="col-span-2 bg-white rounded-md p-3 border border-slate-300 border-2">
-                        <label htmlFor="stock-value-zone" className="block text-xs text-slate-600 font-semibold">Total Stock Value</label>
-                        {priceZonesEnabled && (
-                          <select id="stock-value-zone" value={valueZone} onChange={(event) => setValueZone(Number(event.target.value))}
-                            className="mt-1 mb-1 w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs" data-testid="stock-value-zone">
-                            <option value={1}>Zone 1</option>
-                            <option value={2}>Zone 2</option>
-                          </select>
-                        )}
-                        <p className="text-lg font-mono font-bold text-slate-900">{value.total}</p>
-                        {value.unpriced > 0 && <p className="text-[11px] text-amber-600">{value.unpriced} item(s) without confirmed price not included</p>}
-                      </div>
-                    );
-                  })()}
+                  {canViewStockCosts && (
+                    <div className="col-span-2 grid grid-cols-2 gap-3" data-testid="stock-zone-value-summary">
+                      {[1, 2].map((zone) => {
+                        const value = getStockValueTotal(zone);
+                        return (
+                          <div key={zone} className="rounded-md border-2 border-slate-300 bg-white p-3">
+                            <p className="text-xs font-semibold text-slate-600">Zone {zone} Value</p>
+                            <p
+                              className="text-xl font-black text-slate-900"
+                              style={{ fontFamily: "'Arial Black', Arial, sans-serif" }}
+                              data-testid={`stock-zone-${zone}-value`}
+                            >
+                              {value.total}
+                            </p>
+                            {value.unpriced > 0 && <p className="text-[11px] text-amber-600">{value.unpriced} item(s) without confirmed price not included</p>}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
             </motion.div>

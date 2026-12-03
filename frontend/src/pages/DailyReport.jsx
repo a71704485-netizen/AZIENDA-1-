@@ -193,8 +193,8 @@ const FINANCIAL_SECTIONS = [
   ["historical_cost_unavailable", "Historical cost unavailable", "Sales not linked to verified batch costs"],
   ["expenses", "Expenses", "Recorded expenses and completed fleet costs"],
   ["salaries", "Salaries", "Calculated gross payroll; monthly fixed pay is prorated to the period"],
-  ["buyings", "Buyings", "Purchases deducted in the estimated profit calculation"],
-  ["grvs", "GRV", "Accepted stock receipt value deducted in estimated company profit"],
+  ["buyings", "Buyings", "Purchases included in Total Expenses under existing report rules"],
+  ["grvs", "GRV", "Accepted stock receipt value included in Total Expenses under existing report rules"],
 ];
 
 const MONEY_LABELS = [
@@ -210,7 +210,7 @@ const MONEY_LABELS = [
   ["salaries", "Calculated salaries", "salary_count", "salaries"],
   ["grv", "GRV received", "grv_count", "grvs"],
   ["profit_margin", "Profit margin", null, "profit_reconciliation"],
-  ["final_profit", "Estimated company profit", null, "profit_reconciliation"],
+  ["final_profit", "Owner-defined Actual Profit", null, "profit_reconciliation"],
 ];
 
 function InvoicePaymentsDetails({ invoice }) {
@@ -490,18 +490,19 @@ function FinancialReport({ report, mode, onModeChange, category, onCategoryChang
           <section id="financial-section-profit_reconciliation" className="overflow-hidden rounded-xl border border-slate-200 bg-white">
             <button type="button" onClick={() => setOpenedSection(openedSection === "profit_reconciliation" ? "" : "profit_reconciliation")} className="w-full bg-slate-50 px-4 py-3 text-left font-semibold text-slate-800 hover:bg-slate-100">Profit reconciliation · {money(summary.final_profit)}</button>
             {(openedSection === "profit_reconciliation" || printing) && <div className="divide-y divide-slate-100 px-4 text-sm">
-              <div className="flex justify-between py-2"><span>Sales · standard + Express invoices</span><span>{formatMoney(summary.sales_revenue)}</span></div>
-              <div className="flex justify-between py-2"><span>Outstanding BLN · all issued invoices</span><span>{formatMoney(summary.pending_payments)}</span></div>
-              <div className="flex justify-between py-2"><span>Current Zone 2 stock value</span><span>{summary.stock_value_zone2_status === "restricted" ? "Restricted" : money(summary.stock_value_zone2)}</span></div>
-              {summary.stock_value_zone2_unpriced_count > 0 && <p className="py-2 text-xs text-amber-700">{summary.stock_value_zone2_unpriced_count} stock items lack confirmed active prices; estimated profit is unavailable.</p>}
-              <div className="flex justify-between py-2"><span>Eligible recorded expenses</span><span>− {formatMoney(summary.expenses)}</span></div>
+              <div className="flex justify-between py-2"><span>Total Sales · standard + Express invoices</span><span>{money(summary.sales_revenue)}</span></div>
+              <div className="flex justify-between py-2"><span>Outstanding Balance · period-end balance</span><span>{money(summary.pending_payments)}</span></div>
+              <div className="flex justify-between py-2"><span>Current Zone 2 stock value at selling price</span><span>{summary.stock_value_zone2_status === "restricted" ? "Restricted" : money(summary.stock_value_zone2)}</span></div>
+              {summary.stock_value_zone2_unpriced_count > 0 && <p className="py-2 text-xs text-amber-700">{summary.stock_value_zone2_unpriced_count} stock items lack confirmed active prices; Actual Profit is unavailable.</p>}
+              <div className="flex justify-between py-2"><span>Recorded business and fleet expenses</span><span>− {money(summary.expenses)}</span></div>
               <div className="flex justify-between py-2"><span>Buyings</span><span>− {formatMoney(summary.buyings)}</span></div>
               <div className="flex justify-between py-2"><span>Calculated gross salaries</span><span>− {formatMoney(summary.salaries)}</span></div>
               <div className="flex justify-between py-2"><span>Accepted GRV costs</span><span>− {formatMoney(summary.grv)}</span></div>
               <div className="flex justify-between py-2"><span>Chemical inventory value · ZAR (separate)</span><span>{summary.chemical_stock_value_status === "restricted" ? "Restricted" : summary.chemical_stock_value_status === "not_configured" ? "Not configured" : money(summary.chemical_stock_value)}</span></div>
-              <div className="flex justify-between py-2"><span>Profit margin · estimated profit / Sales</span><span>{metricValue("profit_margin")}</span></div>
+              <div className="flex justify-between py-2"><span>Total Expenses</span><span>− {money(summary.total_expenses)}</span></div>
+              <div className="flex justify-between py-2"><span>Profit Margin · Actual Profit / Total Sales</span><span>{metricValue("profit_margin")}</span></div>
               <p className="py-2 text-xs text-slate-500">Payments received and verified historical COGS are shown separately for reference and are not added or deducted again.</p>
-              <div className="flex justify-between py-3 font-bold"><span>Estimated company profit</span><span className={profitClass}>{money(summary.final_profit)}</span></div>
+              <div className="flex justify-between py-3 font-bold"><span>Owner-defined Actual Profit</span><span className={profitClass}>{money(summary.final_profit)}</span></div>
               <p className="pb-3 text-xs text-slate-500">{summary.profit_status}</p>
             </div>}
           </section>
@@ -515,7 +516,7 @@ function FinancialReport({ report, mode, onModeChange, category, onCategoryChang
               </table>
             </div>
           </section>
-          {report.previous_period && <p className="text-xs text-slate-500">Previous period ({report.previous_period.start} — {report.previous_period.end}): sales {formatMoney(report.previous_period.summary.sales_revenue)}, payments {formatMoney(report.previous_period.summary.payments_received)}, expenses {formatMoney(report.previous_period.summary.expenses)}, final profit {money(report.previous_period.summary.final_profit)}.</p>}
+          {report.previous_period && <p className="text-xs text-slate-500">Previous period ({report.previous_period.start} — {report.previous_period.end}): sales {money(report.previous_period.summary.sales_revenue)}, payments {money(report.previous_period.summary.payments_received)}, expenses {money(report.previous_period.summary.total_expenses)}, Actual Profit {money(report.previous_period.summary.actual_profit)}.</p>}
         </div>
       )}
     </div>

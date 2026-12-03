@@ -27,16 +27,24 @@ function Stat({ label, value, icon: Icon, tone, testid }) {
 
 function ProfitPanel({ title, p, testid }) {
   const neg = (p?.profit || 0) < 0;
+  const displayMoney = (value) => value == null ? "Unavailable" : fmtMoney(value);
   return (
     <Card className="p-5" data-testid={testid}>
       <p className="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-3">{title}</p>
       <div className="space-y-1.5 text-sm">
-        <div className="flex justify-between"><span className="text-slate-500">Revenue (payments)</span><span className="font-mono text-emerald-700">{fmtMoney(p?.revenue)}</span></div>
+        <div className="flex justify-between"><span className="text-slate-500">Total Sales</span><span className="font-mono text-emerald-700">{displayMoney(p?.sales)}</span></div>
+        <div className="flex justify-between"><span className="text-slate-500">Period-end Outstanding Balance</span><span className="font-mono">{displayMoney(p?.outstanding)}</span></div>
+        <div className="flex justify-between"><span className="text-slate-500">Current Zone 2 Stock Value · selling price</span><span className="font-mono">{p?.zone2_stock_status === "restricted" ? "Restricted" : displayMoney(p?.zone2_stock)}</span></div>
         <div className="flex justify-between"><span className="text-slate-500">Expenses</span><span className="font-mono text-orange-600">- {fmtMoney(p?.expenses)}</span></div>
         <div className="flex justify-between"><span className="text-slate-500">Buyings</span><span className="font-mono text-orange-600">- {fmtMoney(p?.buyings)}</span></div>
         <div className="flex justify-between"><span className="text-slate-500">Salaries</span><span className="font-mono text-orange-600">- {fmtMoney(p?.salaries)}</span></div>
         <div className="flex justify-between"><span className="text-slate-500">Accepted GRV costs</span><span className="font-mono text-orange-600">- {fmtMoney(p?.grv_expenses)}</span></div>
-        <div className="flex justify-between border-t border-border pt-2 mt-2"><span className="font-bold text-slate-800">Estimated Result</span><span className={`font-mono font-bold ${neg ? "text-red-600" : "text-slate-900"}`}>{fmtMoney(p?.profit)}</span></div>
+        <div className="flex justify-between border-t border-border pt-2"><span className="font-semibold text-slate-700">Total Expenses</span><span className="font-mono font-semibold text-orange-600">- {fmtMoney(p?.total_expenses)}</span></div>
+        {!!p?.grv_manual_review_count && <p className="rounded-md bg-amber-50 p-2 text-xs text-amber-800" role="status">
+          {p.grv_manual_review_count} confirmed GRV(s) without a valid Total Including VAT are excluded from this total and need manual review.
+        </p>}
+        <div className="flex justify-between border-t border-border pt-2 mt-2"><span className="font-bold text-slate-800">Owner-Defined Actual Profit</span><span className={`font-mono font-bold ${neg ? "text-red-600" : "text-slate-900"}`}>{displayMoney(p?.profit)}</span></div>
+        <div className="flex justify-between"><span className="text-slate-500">Profit Margin · Actual Profit / Total Sales</span><span className="font-mono">{p?.profit_margin == null ? "Unavailable" : `${p.profit_margin}%`}</span></div>
       </div>
     </Card>
   );
@@ -287,7 +295,7 @@ export default function Expenses() {
         <ProfitPanel title={`This week (from ${fmtDate(report?.week_start)})`} p={report?.week} testid="profit-week" />
         <ProfitPanel title={`This month (from ${fmtDate(report?.month_start)})`} p={report?.month} testid="profit-month" />
       </div>
-      <p className="text-xs text-slate-400 -mt-3">Estimated result = payments received − recorded expenses − Buyings − calculated gross salaries − accepted GRV costs. Expenses include completed fleet costs; salary is calculated from payroll records.</p>
+      <p className="text-xs text-slate-400 -mt-3">Actual Profit = (Total Sales + period-end Outstanding Balance + current Zone 2 Stock Value at selling price) − Total Expenses. Total Expenses includes recorded expenses, completed fleet costs, Buyings, calculated salaries and accepted GRV totals; production costs are excluded.</p>
 
       {costs && (Object.keys(costs.by_category).length > 0) && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
