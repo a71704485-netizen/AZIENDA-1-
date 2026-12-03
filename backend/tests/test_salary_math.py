@@ -964,6 +964,7 @@ def test_salary_report_live_balance_includes_new_advance_in_current_week(monkeyp
         "salary_advances": [
             {"employee_id": employee["id"], "date": "2026-11-23", "amount": 500},
             {"employee_id": employee["id"], "date": "2026-11-25", "amount": 300},
+            {"employee_id": employee["id"], "date": "2026-11-30", "amount": 1000},
         ],
         "salary_cuts": [],
     }
@@ -977,7 +978,8 @@ def test_salary_report_live_balance_includes_new_advance_in_current_week(monkeyp
 
     # The current total balance must include additions dated inside this week,
     # while the opening balance remains a historical period-start snapshot.
-    assert result["balance"] == 800
+    assert result["balance"] == 1800
     assert result["available_balance"] == 800
     assert result["balance_before_period"] == 0
     assert result["balance_after_period"] == 800
+    assert result["period_remaining_balance"] == 800

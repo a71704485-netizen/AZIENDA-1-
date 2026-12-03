@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { fmtMoney, fmtDate, fmtDateTime, STATUS_META, documentFilename, today } from "@/lib/format";
 import { Card, Btn, Input, Badge, PageHeader, Empty, Modal } from "@/components/common";
-import { Eye, FileText, Search, Plus, Pencil, Trash2, Download, RotateCcw, Archive, MessageCircle, Link2Off, RefreshCw, LoaderCircle, Printer } from "lucide-react";
+import { Eye, FileText, Package, Search, Plus, Pencil, Trash2, Download, RotateCcw, Archive, MessageCircle, Link2Off, RefreshCw, LoaderCircle, Printer } from "lucide-react";
 import { toast } from "sonner";
 import { api, apiError } from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
@@ -64,6 +64,11 @@ export default function InvoiceList({ express = false }) {
   const [invoiceSummary, setInvoiceSummary] = useState(null);
   const [invoiceSummaryLoading, setInvoiceSummaryLoading] = useState(false);
   const [invoiceSummaryError, setInvoiceSummaryError] = useState("");
+  const [dailyItemsOpen, setDailyItemsOpen] = useState(false);
+  const [dailyItemsDate, setDailyItemsDate] = useState(today());
+  const [dailyItems, setDailyItems] = useState(null);
+  const [dailyItemsLoading, setDailyItemsLoading] = useState(false);
+  const [dailyItemsError, setDailyItemsError] = useState("");
   const [showArchived, setShowArchived] = useState(false);
   const [page, setPage] = useState(1);
   const [reload, setReload] = useState(0);
@@ -452,6 +457,28 @@ export default function InvoiceList({ express = false }) {
   ]);
 
   useEffect(() => {
+    if (!dailyItemsOpen) return undefined;
+    let active = true;
+    setDailyItems(null);
+    setDailyItemsLoading(true);
+    setDailyItemsError("");
+    api.getUncached("/invoices/daily-items", { express, report_date: dailyItemsDate })
+      .then((result) => {
+        if (!Array.isArray(result.items)) throw new Error("The daily invoice items response is not valid.");
+        if (active) setDailyItems(result);
+      })
+      .catch((error) => {
+        if (!active) return;
+        setDailyItems(null);
+        setDailyItemsError(apiError(error));
+      })
+      .finally(() => {
+        if (active) setDailyItemsLoading(false);
+      });
+    return () => { active = false; };
+  }, [dailyItemsDate, dailyItemsOpen, express, user?.company_id]);
+
+  useEffect(() => {
     setList([]);
     setTotal(0);
     setPage(1);
@@ -823,18 +850,37 @@ export default function InvoiceList({ express = false }) {
   return (
     <div>
       <PageHeader title={express ? "Express Website Invoices" : "Invoices"} subtitle={loading ? "Loading invoices..." : `Showing ${rangeStart}–${rangeEnd} of ${total} invoices`}>
-        <Btn
-          variant="outline"
-          onClick={() => {
-            setInvoiceSummaryStartDate(today());
-            setInvoiceSummaryEndDate(today());
-            setInvoiceSummary(null);
-            setInvoiceSummaryError("");
-            setInvoiceSummaryOpen(true);
-          }}
-          data-testid={express ? "express-invoice-summary-open" : "invoice-summary-open"}
-        ><FileText size={16} /> Invoice Summary</Btn>
-        <Btn onClick={() => nav(`${listPath}/new`)} data-testid="new-invoice-btn"><Plus size={16} /> Create Invoice</Btn>
+        <div className="flex w-full flex-col items-end gap-2 sm:w-auto">
+          <div className="flex w-full justify-end gap-2">
+            <Btn className="whitespace-nowrap" onClick={() => nav(`${listPath}/new`)} data-testid="new-invoice-btn"><Plus size={16} /> Create Invoice</Btn>
+            <Btn variant="outline" className="whitespace-nowrap shadow-sm" style={{ backgroundColor: "#7893A8", borderColor: "#607B91", color: "#FFFFFF" }} onClick={() => nav(`${listPath}/new?quotation=1`)} data-testid="new-quotation-btn"><Plus size={16} /> Create Quotation</Btn>
+          </div>
+          <div className="flex w-full flex-wrap justify-end gap-2">
+            <Btn
+              className="whitespace-nowrap"
+              variant="outline"
+              onClick={() => {
+                setInvoiceSummaryStartDate(today());
+                setInvoiceSummaryEndDate(today());
+                setInvoiceSummary(null);
+                setInvoiceSummaryError("");
+                setInvoiceSummaryOpen(true);
+              }}
+              data-testid={express ? "express-invoice-summary-open" : "invoice-summary-open"}
+            ><FileText size={16} /> Invoice Summary</Btn>
+            {user?.company_id === "superiqfoam" && <Btn
+              className="whitespace-nowrap"
+              variant="outline"
+              onClick={() => {
+                setDailyItemsDate(today());
+                setDailyItems(null);
+                setDailyItemsError("");
+                setDailyItemsOpen(true);
+              }}
+              data-testid={express ? "express-daily-items-open" : "invoice-daily-items-open"}
+            ><Package size={16} /> Today's Outgoing Pieces</Btn>}
+          </div>
+        </div>
       </PageHeader>
 
       {!express && <div className="mb-4 flex gap-2 border-b border-border" role="tablist" aria-label="Invoice sections">
@@ -974,7 +1020,7 @@ export default function InvoiceList({ express = false }) {
                 <tr key={i.id} className="border-b border-border/60 hover:bg-slate-50 cursor-pointer" onClick={() => i.archived ? view(i.id) : nav(`${listPath}/${i.id}`)} data-testid={`invoice-row-${i.id}`}>
                   <td className="px-3" onClick={(event) => event.stopPropagation()}><input type="checkbox" className="h-5 w-5 accent-primary" checked={printSel.includes(i.id)} onChange={() => togglePrintSelection(i.id)} aria-label={`Select invoice ${i.number || "draft"} for printing`} data-testid={`select-invoice-for-print-${i.id}`} /></td>
                   {canManageInvoices && <td className="px-3" onClick={(e) => e.stopPropagation()}>{(showArchived ? i.archived : !i.archived && i.status === "draft") && <input type="checkbox" checked={sel.includes(i.id)} onChange={() => toggle(i.id)} data-testid={`select-invoice-${i.id}`} />}</td>}
-                  <td className="px-4 py-3 font-mono font-semibold text-slate-700">{i.number || "DRAFT"}{i.archived && <span className="ml-2 inline-block rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800 font-sans">Archived</span>}{i.opening_balance && <span className="ml-2 inline-block rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 text-[10px] font-semibold text-violet-700 font-sans" data-testid={`opening-badge-${i.id}`}>Opening Balance</span>}</td>
+                  <td className="px-4 py-3 font-mono font-semibold text-slate-700">{i.number || "DRAFT"}{i.document_type === "quotation" && <span className="ml-2 inline-block rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-800 font-sans">Quotation</span>}{i.archived && <span className="ml-2 inline-block rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800 font-sans">Archived</span>}{i.opening_balance && <span className="ml-2 inline-block rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 text-[10px] font-semibold text-violet-700 font-sans" data-testid={`opening-badge-${i.id}`}>Opening Balance</span>}</td>
                   <td className="px-4 text-slate-600">{i.customer_name}{i.customer_deleted && <Badge cls="ml-2 border-red-200 bg-red-50 text-red-700">Deleted customer</Badge>}</td>
                   <td className="px-4 text-slate-500">{fmtDate(i.date)}</td>
                   <td className="px-4 text-slate-500">{fmtDate(i.due_date)}</td>
@@ -1123,6 +1169,64 @@ export default function InvoiceList({ express = false }) {
                           <td className="px-3 py-2">{fmtDate(invoice.date)}</td>
                           <td className="px-3 py-2 text-right font-mono font-semibold">
                             {invoice.total == null ? "Unavailable" : fmtMoney(invoice.total)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </Modal>
+
+      <Modal
+        open={dailyItemsOpen}
+        onClose={() => setDailyItemsOpen(false)}
+        title={express ? "Today's Express Outgoing Pieces" : "Today's Outgoing Pieces"}
+        wide
+      >
+        <div className="space-y-4">
+          <Input
+            label="Date"
+            type="date"
+            value={dailyItemsDate}
+            onChange={(event) => setDailyItemsDate(event.target.value)}
+            data-testid={express ? "express-daily-items-date" : "invoice-daily-items-date"}
+          />
+          {dailyItemsError && <p className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">{dailyItemsError}</p>}
+          {dailyItemsLoading ? (
+            <p className="py-8 text-center text-sm text-slate-400" role="status">Loading today's outgoing pieces...</p>
+          ) : dailyItems && (
+            <>
+              <div className="rounded-lg bg-slate-50 px-4 py-2">
+                <p className="text-xs text-slate-500">Total pieces · {fmtDate(dailyItems.report_date)}</p>
+                <p className="font-mono font-bold text-slate-800" data-testid={express ? "express-daily-items-total" : "invoice-daily-items-total"}>
+                  {Number(dailyItems.total_quantity || 0).toLocaleString(undefined, { maximumFractionDigits: 2 })}
+                </p>
+              </div>
+              {dailyItems.items.length === 0 ? (
+                <Empty title="No items issued on this date" />
+              ) : (
+                <div className="overflow-x-auto rounded-lg border border-border">
+                  <table className="w-full text-sm" data-testid={express ? "express-daily-items-table" : "invoice-daily-items-table"}>
+                    <thead className="bg-slate-50 text-left text-xs text-slate-500">
+                      <tr>
+                        <th className="px-3 py-2">Product</th>
+                        <th className="px-3 py-2">Category</th>
+                        <th className="px-3 py-2">Measure</th>
+                        <th className="px-3 py-2 text-right">Quantity</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {dailyItems.items.map((item) => (
+                        <tr key={`${item.product}|${item.category}|${item.size}`} className="border-t border-border/60">
+                          <td className="px-3 py-2">{item.product}</td>
+                          <td className="px-3 py-2">{item.category}</td>
+                          <td className="px-3 py-2">{item.size}</td>
+                          <td className="px-3 py-2 text-right font-mono font-semibold">
+                            {Number(item.quantity).toLocaleString(undefined, { maximumFractionDigits: 2 })}
                           </td>
                         </tr>
                       ))}

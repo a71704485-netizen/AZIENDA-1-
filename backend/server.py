@@ -5800,6 +5800,7 @@ class InvoiceIn(BaseModel):
     # New invoices are issued by default; only an explicit user draft action may create a draft.
     status: str = "issued"
     invoice_type: Literal["standard", "express"] = "standard"
+    document_type: Literal["invoice", "quotation"] = "invoice"
     previous_invoices_pending: List[PreviousInvoiceBalanceIn] = Field(default_factory=list)
     include_previous_balance: bool = True
     edit_reason: Optional[str] = ""
@@ -6077,6 +6078,7 @@ async def get_invoices(
                 "date": 1, "due_date": 1, "zone": 1, "total": 1,
                 "amount_paid": 1, "outstanding": 1, "status": 1, "archived": 1,
                 "opening_balance": 1, "include_on_daily_report": 1, "created_at": 1,
+                "document_type": 1,
             },
         )
         invs = page_result["items"]
@@ -6216,6 +6218,55 @@ async def get_expense_summary(
         "missing_amount_count": missing_amount_count,
         "status": "incomplete" if missing_amount_count else "complete",
         "expenses": expenses,
+    }
+
+
+@api.get("/invoices/daily-items")
+async def get_daily_invoice_items(
+    report_date: Optional[str] = None,
+    express: bool = False,
+    user=Depends(get_current_user),
+):
+    requested_date = report_date or today_str()
+    selected_date, _ = invoice_summary_period(requested_date, requested_date)
+    conditions = {
+        **invoice_list_query(express),
+        "status": {"$nin": ["draft", "void"]},
+    }
+    records = await daily_report_records("invoices", selected_date, conditions)
+    totals = {}
+    for invoice in records:
+        for item in invoice.get("items") or []:
+            category = " ".join(str(item.get("category") or "").split())
+            description = " ".join(str(item.get("description") or "").split())
+            size = " ".join(str(item.get("size") or "").split())
+            if not (category or description or size):
+                continue
+            if not category and not size and description.casefold() == "opening balance":
+                continue
+            quantity = D(item.get("qty"))
+            if not quantity.is_finite() or quantity <= 0:
+                continue
+            product = description or category or "—"
+            category_label = category or "—"
+            size_label = size or "—"
+            key = (product.casefold(), category_label.casefold(), size_label.casefold())
+            if key not in totals:
+                totals[key] = {
+                    "product": product,
+                    "category": category_label,
+                    "size": size_label,
+                    "quantity": Decimal("0"),
+                }
+            totals[key]["quantity"] += quantity
+    items = [
+        {**entry, "quantity": r2(entry["quantity"])}
+        for _, entry in sorted(totals.items())
+    ]
+    return {
+        "report_date": selected_date,
+        "total_quantity": r2(sum((entry["quantity"] for entry in totals.values()), Decimal("0"))),
+        "items": items,
     }
 
 
@@ -6889,6 +6940,10 @@ async def validate_invoice_item_price_edits(body, existing, user):
 
 @api.post("/invoices")
 async def create_invoice(body: InvoiceIn, user=Depends(get_current_user)):
+    if body.document_type == "quotation":
+        if body.deduct_stock:
+            raise HTTPException(400, "Stock cannot be deducted for a quotation")
+        body = body.model_copy(update={"status": "draft", "order_ids": []})
     await validate_invoice_item_price_edits(body, None, user)
     if body.idempotency_key:
         existing_submission = await db.invoices.find_one(
@@ -6939,10 +6994,11 @@ async def create_invoice(body: InvoiceIn, user=Depends(get_current_user)):
                 raise HTTPException(409, "This invoice submission key was already used for different invoice data") from error
             await link_invoice_orders(existing_submission, user)
             return invoice_for_user(existing_submission, user)
-        await link_invoice_orders(record, user)
-        await emit_workflow_event("invoice.created", record)
-        if record.get("status") != "draft":
-            await emit_workflow_event("invoice.issued", record)
+        if record.get("document_type") != "quotation":
+            await link_invoice_orders(record, user)
+            await emit_workflow_event("invoice.created", record)
+            if record.get("status") != "draft":
+                await emit_workflow_event("invoice.issued", record)
         await log_audit(
             "invoice", record["id"], "invoice_created", user,
             after={field: record.get(field) for field in INVOICE_AUDIT_FIELDS if field in record},
@@ -6984,13 +7040,22 @@ async def update_invoice(iid: str, body: InvoiceIn, user=Depends(get_current_use
         raise HTTPException(404, "Invoice not found")
     if existing.get("status") == "void":
         raise HTTPException(400, "Cannot edit a voided invoice")
+    if existing.get("document_type") == "quotation":
+        if body.deduct_stock:
+            raise HTTPException(400, "Stock cannot be deducted for a quotation")
+        body = body.model_copy(update={
+            "document_type": "quotation",
+            "status": "draft",
+            "order_ids": [],
+            "deduct_stock": False,
+        })
     reason = (body.edit_reason or "").strip()
     if not reason:
         raise HTTPException(400, "A reason is required to edit an invoice")
     await consume_invoice_action_authorization(body.supervisor_authorization, iid, "edit", user)
     await validate_invoice_item_price_edits(body, existing, user)
     inv = await _prepare_invoice(body, user=user, existing=existing)
-    inv["status"] = invoice_status_for_update(body, existing.get("status"))
+    inv["status"] = "draft" if existing.get("document_type") == "quotation" else invoice_status_for_update(body, existing.get("status"))
     if existing.get("idempotency_key"):
         inv["idempotency_key"] = existing["idempotency_key"]
     else:
@@ -6998,6 +7063,7 @@ async def update_invoice(iid: str, body: InvoiceIn, user=Depends(get_current_use
     if existing.get("submission_payload_hash"):
         inv["submission_payload_hash"] = existing["submission_payload_hash"]
     inv["invoice_type"] = existing.get("invoice_type", "standard")
+    inv["document_type"] = existing.get("document_type", "invoice")
     inv["previous_invoices_pending"] = existing.get("previous_invoices_pending", [])
     if existing.get("customer_id") != inv.get("customer_id"):
         inv["customer_balance_before_invoice"] = await customer_balance_before_invoice(
@@ -7068,7 +7134,8 @@ async def update_invoice(iid: str, body: InvoiceIn, user=Depends(get_current_use
         after={field: rec.get(field) for field in INVOICE_AUDIT_FIELDS if field in rec},
         reason=reason,
     )
-    await emit_workflow_event("invoice.updated", rec)
+    if rec.get("document_type") != "quotation":
+        await emit_workflow_event("invoice.updated", rec)
     if existing.get("status") == "draft" and rec.get("status") != "draft":
         await emit_workflow_event("invoice.issued", rec)
     rec["status"] = derive_status(rec)
@@ -7159,6 +7226,8 @@ async def issue_invoice(iid: str, body: InvoiceIssueIn = InvoiceIssueIn(), user=
     inv = await db.invoices.find_one({"id": iid})
     if not inv:
         raise HTTPException(404, "Invoice not found")
+    if inv.get("document_type") == "quotation":
+        raise HTTPException(409, "A quotation cannot be issued as an invoice")
     if inv.get("archived"):
         raise HTTPException(409, "Restore this invoice before issuing it")
     if inv.get("status") == "void":
@@ -7453,6 +7522,8 @@ async def record_payment(iid: str, body: PaymentIn, user=Depends(get_current_use
     inv = await db.invoices.find_one({"id": iid})
     if not inv:
         raise HTTPException(404, "Invoice not found")
+    if inv.get("document_type") == "quotation":
+        raise HTTPException(400, "Payments cannot be recorded for a quotation")
     if inv.get("archived"):
         raise HTTPException(409, "Restore this invoice before recording a payment")
     if inv.get("status") == "void":
@@ -11380,7 +11451,7 @@ async def salary_report(start_date, end_date, *, include_monthly_salaries=False)
             "cut": cut,
             "net_salary": r2(net_and_balance["net_pay"]),
             "period_opening_balance": r2(balance_before_period),
-            "period_remaining_balance": r2(net_and_balance["remaining_balance"]),
+            "period_remaining_balance": r2(balance_through_period),
             "standard_salary_detail": standard_salary_detail,
         })
     return {

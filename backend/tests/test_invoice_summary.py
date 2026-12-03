@@ -18,6 +18,8 @@ def matches(record, query):
             continue
         value = record.get(key)
         if isinstance(expected, dict):
+            if "$in" in expected and value not in expected["$in"]:
+                return False
             if "$ne" in expected and value == expected["$ne"]:
                 return False
             if "$nin" in expected and value in expected["$nin"]:
@@ -40,7 +42,9 @@ class InvoiceCursor:
     def __init__(self, records):
         self.records = records
 
-    def sort(self, fields):
+    def sort(self, fields, direction=None):
+        if isinstance(fields, str):
+            fields = [(fields, direction or 1)]
         for field, direction in reversed(fields):
             self.records.sort(
                 key=lambda record: record.get(field) or "",
@@ -238,6 +242,79 @@ def test_invoice_summary_keeps_express_invoices_separate_and_reports_real_zero(m
     assert empty_result["status"] == "complete"
     assert empty_result["invoice_count"] == 0
     assert empty_result["total_value"] == 0
+
+
+def test_daily_invoice_items_group_issued_quantities_and_exclude_inactive_invoices(monkeypatch):
+    database = InvoiceDatabase([
+        {
+            "id": "standard-1", "company_id": "superiqfoam",
+            "invoice_type": "standard", "date": "2026-12-03", "status": "issued",
+            "items": [
+                {"qty": 2, "description": "Foam product", "category": "Standard", "size": "100x200"},
+                {"qty": 3, "description": "Foam product", "category": "Standard", "size": "100x200"},
+                {"qty": 1, "category": "Candy", "size": "760"},
+                {"qty": 10, "description": "Opening balance"},
+            ],
+        },
+        {
+            "id": "standard-2", "company_id": "superiqfoam",
+            "invoice_type": "standard", "date": "2026-12-03", "status": "paid",
+            "items": [{"qty": 1.5, "description": "Foam product", "category": "Standard", "size": "100x200"}],
+        },
+        {
+            "id": "draft", "company_id": "superiqfoam",
+            "invoice_type": "standard", "date": "2026-12-03", "status": "draft",
+            "items": [{"qty": 20, "category": "Draft", "size": "1"}],
+        },
+        {
+            "id": "void", "company_id": "superiqfoam",
+            "invoice_type": "standard", "date": "2026-12-03", "status": "void",
+            "items": [{"qty": 20, "category": "Void", "size": "1"}],
+        },
+        {
+            "id": "archived", "company_id": "superiqfoam",
+            "invoice_type": "standard", "date": "2026-12-03", "status": "issued", "archived": True,
+            "items": [{"qty": 20, "category": "Archived", "size": "1"}],
+        },
+        {
+            "id": "yesterday", "company_id": "superiqfoam",
+            "invoice_type": "standard", "date": "2026-12-02", "status": "issued",
+            "items": [{"qty": 20, "category": "Yesterday", "size": "1"}],
+        },
+        {
+            "id": "express", "company_id": "superiqfoam",
+            "invoice_type": "express", "date": "2026-12-03", "status": "issued",
+            "items": [{"qty": 7, "category": "Express", "size": "2"}],
+        },
+    ])
+    monkeypatch.setattr(
+        server,
+        "db",
+        server.ScopedDatabase(InvoiceClient(database), database),
+    )
+    company_context = server.active_company_id.set("superiqfoam")
+    try:
+        standard = asyncio.run(server.get_daily_invoice_items(
+            report_date="2026-12-03",
+            user={},
+        ))
+        express = asyncio.run(server.get_daily_invoice_items(
+            report_date="2026-12-03",
+            express=True,
+            user={},
+        ))
+    finally:
+        server.active_company_id.reset(company_context)
+
+    assert standard["total_quantity"] == 7.5
+    assert standard["items"] == [
+        {"product": "Candy", "category": "Candy", "size": "760", "quantity": 1},
+        {"product": "Foam product", "category": "Standard", "size": "100x200", "quantity": 6.5},
+    ]
+    assert express["total_quantity"] == 7
+    assert express["items"] == [
+        {"product": "Express", "category": "Express", "size": "2", "quantity": 7},
+    ]
 
 
 @pytest.mark.parametrize(

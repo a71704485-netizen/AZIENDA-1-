@@ -1390,7 +1390,7 @@ export default function SalariesManagement() {
                         onClick={() => setAdvanceModal({ employee_id: employee.employee_id, employee_name: employee.name, amount: "", date: today(), notes: "" })}
                         className="w-full px-1 py-1 text-center text-[#2633a0] hover:underline"
                         title="Add balance"
-                      >{employee.balance_before_period || 0}</button>
+                      >{employee.balance_after_period ?? employee.balance_before_period ?? 0}</button>
                     </td>
                     <td className="border border-slate-300 px-2 py-1 font-mono">{employee.worked_hours || 0}</td>
                     <td className="border border-slate-300 px-2 py-1 font-mono">{Number(employee.present_days || 0) + Number(employee.half_days || 0) * 0.5}</td>

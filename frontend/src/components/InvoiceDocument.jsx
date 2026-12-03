@@ -29,8 +29,10 @@ export const InvoiceDocument = forwardRef(function InvoiceDocument({
   customerBalanceBeforeInvoice = 0,
   showCustomerBalance = false,
   printTemplate = null,
+  documentType = inv.document_type,
 }, ref) {
   const activePrintTemplate = printTemplate?.is_configured ? printTemplate : null;
+  const documentLabel = documentType === "quotation" ? "QUOTATION" : "INVOICE";
   const rows = (inv.items || []).filter((it) => (it.category || it.size || it.description) &&
     !(!it.category && !it.size && it.description?.trim().toLowerCase() === "opening balance"));
   const shipTo = inv.destination || customer.city || customer.address || "";
@@ -103,18 +105,18 @@ export const InvoiceDocument = forwardRef(function InvoiceDocument({
             {settings.tax_number && <p>VAT No: {settings.tax_number}</p>}
           </>}
         </div>
-        <div className="text-right"><p className="text-[24px] font-extrabold">INVOICE</p><p className="text-[16px] font-bold font-mono" data-testid="doc-invoice-number">{inv.number || "DRAFT"}</p></div>
+        <div className="text-right"><p className="text-[24px] font-extrabold" data-testid="document-title">{documentLabel}</p><p className="text-[16px] font-bold font-mono" data-testid="doc-invoice-number">{inv.number || "DRAFT"}</p></div>
       </div>
       <div className="border-t border-slate-200 mt-3 pt-3 grid grid-cols-2 gap-4">
         <div>
           <p className="text-[12px] font-bold uppercase text-slate-700 mb-1">Bill To</p>
           <L k="Customer:" v={inv.customer_name} /><L k="Client Number:" v={inv.client_number} /><L k="Address:" v={customer.address} /><L k="City:" v={customer.city} /><L k="Phone:" v={customer.phone} /><L k="Email:" v={customer.email} />
-          <L k="Made By:" v={inv.made_by} /><L k="Assigned Driver:" v={inv.assigned_driver_name} />
+          <L k="Made By:" v={inv.made_by} />{documentLabel !== "QUOTATION" && <L k="Assigned Driver:" v={inv.assigned_driver_name} />}
           <p className="text-[12px] font-bold uppercase text-slate-700 mt-2 mb-1">Ship To</p>
           <p className="leading-5 text-slate-800">{[inv.customer_name, shipTo].filter(Boolean).join(" — ")}</p>
         </div>
         <div className="justify-self-end w-[280px] text-[13px]">
-            {[["Invoice Date:", fmtDate(inv.date)], ["Due Date:", fmtDate(inv.due_date)], ["Price Zone:", `Zone ${inv.zone}`], ["Payment Terms:", inv.payment_terms], ["Reference:", inv.reference]].filter(([k, v]) => v && (k !== "Price Zone:" || (settings.price_zones_enabled ?? !settings.unified_price_list)) && !(inv.opening_balance && k === "Reference:")).map(([k, v]) => (
+            {[[`${documentLabel === "QUOTATION" ? "Quotation" : "Invoice"} Date:`, fmtDate(inv.date)], ["Due Date:", fmtDate(inv.due_date)], ["Price Zone:", `Zone ${inv.zone}`], ["Payment Terms:", inv.payment_terms], ["Reference:", inv.reference]].filter(([k, v]) => v && (k !== "Price Zone:" || (settings.price_zones_enabled ?? !settings.unified_price_list)) && !(inv.opening_balance && k === "Reference:")).map(([k, v]) => (
             <div key={k} className="flex justify-between leading-5"><span className="font-semibold">{k}</span><span className="text-slate-800">{v}</span></div>))}
         </div>
       </div>
@@ -192,8 +194,10 @@ export const InvoiceDocument = forwardRef(function InvoiceDocument({
           {[["Subtotal", totals.subtotal], ["Discount", Number(inv.discount) || 0], ...(Number(inv.delivery_fee) ? [["Delivery Fee", inv.delivery_fee]] : []), ...(Number(inv.extra_charges) ? [["Added", inv.extra_charges]] : []), ...(inv.tax_enabled ? [[`Tax (${inv.tax_rate}%)`, totals.tax]] : [])].map(([k, v]) => (
             <div key={k} className="flex justify-between py-0.5 px-2"><span className="font-semibold text-slate-700">{k}</span><span>{fmtMoney(v)}</span></div>))}
           <div className="flex justify-between py-1 px-2 text-[16px] font-extrabold"><span>Total</span><span data-testid="doc-total">{fmtMoney(totals.total)}</span></div>
-          <div className="flex justify-between py-0.5 px-2 mt-1"><span className="font-semibold text-slate-700">Amount Paid</span><span>{fmtMoney(inv.amount_paid)}</span></div>
-          <div className="flex justify-between py-1.5 px-2 bg-red-50 text-red-800 font-bold"><span>BLN (Balance Remaining)</span><span>{fmtMoney(totals.outstanding)}</span></div>
+          {documentLabel !== "QUOTATION" && <>
+            <div className="flex justify-between py-0.5 px-2 mt-1"><span className="font-semibold text-slate-700">Amount Paid</span><span>{fmtMoney(inv.amount_paid)}</span></div>
+            <div className="flex justify-between py-1.5 px-2 bg-red-50 text-red-800 font-bold"><span>BLN (Balance Remaining)</span><span>{fmtMoney(totals.outstanding)}</span></div>
+          </>}
           {showCustomerBalance && <div className="flex justify-between py-1.5 px-2 bg-amber-50 text-amber-900 font-bold" data-testid="doc-total-customer-balance">
             <span>{customerBalanceLabels.invoice}</span><span>{fmtMoney(customerBalanceBeforeInvoice)}</span>
           </div>}
