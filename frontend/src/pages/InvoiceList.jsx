@@ -117,6 +117,8 @@ export default function InvoiceList({ express = false }) {
   const batchPdfDownloadIdRef = useRef(0);
   const batchPdfDownloadStartedRef = useRef(0);
   const listPath = express ? "/express-invoices" : "/invoices";
+  const documentLabel = showQuotations ? "quotation" : "invoice";
+  const documentLabelPlural = showQuotations ? "quotations" : "invoices";
   const requestExpiredQuotationConfirmations = (invoices, onProceed, onCancel = () => {}) => {
     const expired = invoices.filter((invoice) => invoice.document_type === "quotation"
       && quotationAvailabilityStatus(invoice.due_date, invoice.date, today()) === "expired");
@@ -754,12 +756,12 @@ export default function InvoiceList({ express = false }) {
 
       if (failures.length) {
         toast.error(
-          `Downloaded ${downloaded} separate PDF(s); ${failures.length} invoice(s) failed: ${
+          `Downloaded ${downloaded} separate PDF(s); ${failures.length} ${documentLabel}(s) failed: ${
             failures.map(({ id, error }) => `${id}: ${error}`).join("; ")
           }`,
         );
       } else {
-        toast.success(`Downloaded ${downloaded} separate invoice PDFs.`);
+        toast.success(`Downloaded ${downloaded} separate ${documentLabel} PDFs.`);
       }
       setBatchPdfDownload(null);
       setBatchDownloadBusy(false);
@@ -769,17 +771,17 @@ export default function InvoiceList({ express = false }) {
 
   const printSelectedInvoices = () => {
     if (!printPreview.length) return;
-    if (!window.confirm(`Print ${printPreview.length} invoice(s)? Check the preview to avoid accidental duplicate printing.`)) return;
+    if (!window.confirm(`Print ${printPreview.length} ${documentLabel}(s)? Check the preview to avoid accidental duplicate printing.`)) return;
     const elements = printPreview.map((_, index) => batchPrintRefs.current.get(index));
     const renderFailures = printPreview.flatMap((document, index) => elements[index] ? [] : [{
       id: document.invoice.id,
-      error: "The invoice preview could not be rendered.",
+      error: `The ${documentLabel} preview could not be rendered.`,
     }]);
     const printableElements = elements.filter(Boolean);
     const previousPreparationFailures = printPreviewFailures.filter(
       (failure) => !failure.error.includes("browser blocked the print window"),
     );
-    if (!printableElements.length || !printElements(printableElements, `Invoice batch (${printableElements.length})`)) {
+    if (!printableElements.length || !printElements(printableElements, `${showQuotations ? "Quotation" : "Invoice"} batch (${printableElements.length})`)) {
       const errors = printPreview.map((document) => ({
         id: document.invoice.id,
         error: "The browser blocked the print window. Allow pop-ups and try again.",
@@ -791,27 +793,29 @@ export default function InvoiceList({ express = false }) {
     const printed = printableElements.length;
     setPrintPreviewFailures([...previousPreparationFailures, ...renderFailures]);
     setBatchPrintResult({ printed, failed: previousPreparationFailures.length + renderFailures.length });
-    toast.success(`${printed} invoice(s) sent to the print dialog; ${previousPreparationFailures.length + renderFailures.length} failed to prepare.`);
+    toast.success(`${printed} ${documentLabel}(s) sent to the print dialog; ${previousPreparationFailures.length + renderFailures.length} failed to prepare.`);
   };
   const removeMany = async (ids) => {
-    if (!window.confirm(`Delete ${ids.length} invoice(s)?`)) return;
-    const restoreStock = window.confirm("Also re-add the invoiced quantities to stock? Choose Cancel to archive without changing stock.");
+    if (!window.confirm(`Delete ${ids.length} ${documentLabel}(s)?`)) return;
+    const restoreStock = !showQuotations
+      && window.confirm("Also re-add the invoiced quantities to stock? Choose Cancel to archive without changing stock.");
     try {
       const r = await api.post("/invoices/bulk-delete", { ids, restore_stock: restoreStock });
       toast.success(isInvoiceOwner
-        ? `${r.archived} invoice(s) moved to Archived${r.stock_restored ? " and stock returned" : ""}`
-        : `${r.archived} invoice(s) deleted${r.stock_restored ? " and stock returned" : ""}`);
+        ? `${r.archived} ${documentLabel}(s) moved to Archived${r.stock_restored ? " and stock returned" : ""}`
+        : `${r.archived} ${documentLabel}(s) deleted${r.stock_restored ? " and stock returned" : ""}`);
       load();
     } catch (e) { toast.error(apiError(e)); }
   };
   const archiveMany = async (ids) => {
-    if (!window.confirm(`Archive ${ids.length} invoice(s)? They and their payment records will be retained and can be restored.`)) return;
-    const restoreStock = window.confirm("Also re-add the invoiced quantities to stock? Choose Cancel to archive without changing stock.");
+    if (!window.confirm(`Archive ${ids.length} ${documentLabel}(s)? They and their records will be retained and can be restored.`)) return;
+    const restoreStock = !showQuotations
+      && window.confirm("Also re-add the invoiced quantities to stock? Choose Cancel to archive without changing stock.");
     try {
       const r = await api.post("/invoices/bulk-delete", { ids, restore_stock: restoreStock });
       toast.success(isInvoiceOwner
-        ? `${r.archived} invoice(s) archived${r.stock_restored ? " and stock returned" : ""}`
-        : `${r.archived} invoice(s) deleted${r.stock_restored ? " and stock returned" : ""}`);
+        ? `${r.archived} ${documentLabel}(s) archived${r.stock_restored ? " and stock returned" : ""}`
+        : `${r.archived} ${documentLabel}(s) deleted${r.stock_restored ? " and stock returned" : ""}`);
       load();
     } catch (e) { toast.error(apiError(e)); }
   };
@@ -939,7 +943,7 @@ export default function InvoiceList({ express = false }) {
             <Btn variant="outline" className="whitespace-nowrap shadow-sm" style={{ backgroundColor: "#7893A8", borderColor: "#607B91", color: "#FFFFFF" }} onClick={() => nav(`${listPath}/new?quotation=1`)} data-testid="new-quotation-btn"><Plus size={16} /> Create Quotation</Btn>
           </div>
           <div className="flex w-full flex-wrap justify-end gap-2">
-            <Btn
+            {!showQuotations && <Btn
               className="whitespace-nowrap"
               variant="outline"
               onClick={() => {
@@ -950,7 +954,7 @@ export default function InvoiceList({ express = false }) {
                 setInvoiceSummaryOpen(true);
               }}
               data-testid={express ? "express-invoice-summary-open" : "invoice-summary-open"}
-            ><FileText size={16} /> Invoice Summary</Btn>
+            ><FileText size={16} /> Invoice Summary</Btn>}
             {user?.company_id === "superiqfoam" && <Btn
               className="whitespace-nowrap"
               variant="outline"
@@ -977,7 +981,7 @@ export default function InvoiceList({ express = false }) {
           }}
           className={`border-b-2 px-3 py-2 text-sm font-semibold ${section === "invoices" ? "border-primary text-primary" : "border-transparent text-slate-500"}`}
           data-testid="invoices-section-tab"
-        >Invoices</button>
+        >{showQuotations ? "Quotations" : "Invoices"}</button>
         <button
           type="button"
           role="tab"
@@ -1116,12 +1120,45 @@ export default function InvoiceList({ express = false }) {
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead><tr className="text-left text-xs text-slate-400 bg-slate-50 border-b border-border">
-                <th className="px-3 py-3 w-8" title="Select for printing"><input type="checkbox" className="h-5 w-5 accent-primary" checked={list.length > 0 && list.every((invoice) => printSel.includes(invoice.id))} onChange={(event) => setPrintSel((current) => event.target.checked ? [...new Set([...current, ...list.map((invoice) => invoice.id)])] : current.filter((id) => !list.some((invoice) => invoice.id === id)))} aria-label="Select all invoices on this page for printing" data-testid="select-all-invoices-for-print" /></th>
-                {canManageInvoices && <th className="px-3 py-3 w-8"><input type="checkbox" checked={sel.length > 0 && sel.length === list.filter((i) => showArchived ? i.archived : !i.archived && i.status === "draft").length} onChange={(e) => setSel(e.target.checked ? list.filter((i) => showArchived ? i.archived : !i.archived && i.status === "draft").map((i) => i.id) : [])} data-testid="select-all-invoices" /></th>}<th className="px-4 py-3 font-semibold">{showQuotations ? "Quotations" : "Invoice"}</th><th className="px-4 font-semibold">Customer</th><th className="px-4 font-semibold">Date</th><th className="px-4 font-semibold">Due</th>{priceZonesEnabled && <th className="px-4 font-semibold">Zone</th>}<th className="px-4 font-semibold text-right">Total</th><th className="px-4 font-semibold text-right">Paid</th><th className="px-4 font-semibold text-right">Balance</th><th className="px-4 font-semibold text-center">Status</th><th className="px-4 font-semibold text-right">Actions</th>
+                        <th className="px-3 py-3 w-8" title="Select for printing">
+                          <input
+                            type="checkbox"
+                            className="h-5 w-5 accent-primary"
+                            checked={list.length > 0 && list.every((invoice) => printSel.includes(invoice.id))}
+                            onChange={(event) => setPrintSel((current) => event.target.checked
+                              ? [...new Set([...current, ...list.map((invoice) => invoice.id)])]
+                              : current.filter((id) => !list.some((invoice) => invoice.id === id)))}
+                            aria-label={`Select all ${showQuotations ? "quotations" : "invoices"} on this page for printing`}
+                            data-testid="select-all-invoices-for-print"
+                          />
+                        </th>
+                        {canManageInvoices && <th className="px-3 py-3 w-8">
+                          <input
+                            type="checkbox"
+                            checked={sel.length > 0 && sel.length === list.filter((i) => showArchived ? i.archived : !i.archived && i.status === "draft").length}
+                            onChange={(event) => setSel(event.target.checked
+                              ? list.filter((i) => showArchived ? i.archived : !i.archived && i.status === "draft").map((i) => i.id)
+                              : [])}
+                            aria-label={`Select all ${showQuotations ? "quotations" : "invoices"}`}
+                            data-testid="select-all-invoices"
+                          />
+                        </th>}
+                        <th className="px-4 py-3 font-semibold">{showQuotations ? "Quotation" : "Invoice"}</th>
+                        <th className="px-4 font-semibold">Customer</th>
+                        <th className="px-4 font-semibold">Date</th>
+                        <th className="px-4 font-semibold">{showQuotations ? "Valid Until" : "Due"}</th>
+                        {priceZonesEnabled && <th className="px-4 font-semibold">Zone</th>}
+                        <th className="px-4 font-semibold text-right">Total</th>
+                        {!showQuotations && <>
+                          <th className="px-4 font-semibold text-right">Paid</th>
+                          <th className="px-4 font-semibold text-right">Balance</th>
+                        </>}
+                        <th className="px-4 font-semibold text-center">Status</th>
+                        <th className="px-4 font-semibold text-right">Actions</th>
               </tr></thead>
               <tbody>{list.map((i) => (
                 <tr key={i.id} className="border-b border-border/60 hover:bg-slate-50 cursor-pointer" onClick={() => i.archived ? view(i.id) : nav(`${listPath}/${i.id}`)} data-testid={`invoice-row-${i.id}`}>
-                  <td className="px-3" onClick={(event) => event.stopPropagation()}><input type="checkbox" className="h-5 w-5 accent-primary" checked={printSel.includes(i.id)} onChange={() => togglePrintSelection(i.id)} aria-label={`Select invoice ${i.number || "draft"} for printing`} data-testid={`select-invoice-for-print-${i.id}`} /></td>
+                  <td className="px-3" onClick={(event) => event.stopPropagation()}><input type="checkbox" className="h-5 w-5 accent-primary" checked={printSel.includes(i.id)} onChange={() => togglePrintSelection(i.id)} aria-label={`Select ${documentLabel} ${i.number || (showQuotations ? "quotation" : "draft")} for printing`} data-testid={`select-invoice-for-print-${i.id}`} /></td>
                   {canManageInvoices && <td className="px-3" onClick={(e) => e.stopPropagation()}>{(showArchived ? i.archived : !i.archived && i.status === "draft") && <input type="checkbox" checked={sel.includes(i.id)} onChange={() => toggle(i.id)} data-testid={`select-invoice-${i.id}`} />}</td>}
                   <td className="px-4 py-3 font-mono font-semibold text-slate-700">{i.number || (i.document_type === "quotation" ? "Quotation" : "DRAFT")}{i.archived && <span className="ml-2 inline-block rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800 font-sans">Archived</span>}{i.opening_balance && <span className="ml-2 inline-block rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 text-[10px] font-semibold text-violet-700 font-sans" data-testid={`opening-badge-${i.id}`}>Opening Balance</span>}</td>
                   <td className="px-4 text-slate-600">{i.customer_name}{i.customer_deleted && <Badge cls="ml-2 border-red-200 bg-red-50 text-red-700">Deleted customer</Badge>}</td>
@@ -1129,30 +1166,32 @@ export default function InvoiceList({ express = false }) {
                   <td className="px-4 text-slate-500">{fmtDate(i.due_date)}</td>
                   {priceZonesEnabled && <td className="px-4"><Badge cls="bg-blue-50 text-blue-700 border-blue-200">Z{i.zone}</Badge></td>}
                   <td className="px-4 text-right font-mono text-slate-700">{fmtMoney(i.total)}</td>
-                  <td className="px-4 text-right font-mono text-emerald-600">{fmtMoney(i.amount_paid)}</td>
-                  <td className="px-4 text-right font-mono text-red-600">{fmtMoney(i.outstanding)}</td>
+                  {!showQuotations && <>
+                    <td className="px-4 text-right font-mono text-emerald-600">{fmtMoney(i.amount_paid)}</td>
+                    <td className="px-4 text-right font-mono text-red-600">{fmtMoney(i.outstanding)}</td>
+                  </>}
                   <td className="px-4 text-center"><Badge cls={invoiceStatusMeta(i, statusDate)?.cls}>{invoiceStatusMeta(i, statusDate)?.label}</Badge></td>
                   <td className="px-4 text-right">
-                    <button onClick={(e) => { e.stopPropagation(); view(i.id); }} data-testid={`view-invoice-row-${i.id}`} title="View invoice" aria-label={`View invoice ${i.number || "draft"}`} className="inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 hover:border-primary hover:text-primary transition-colors">
+                    <button onClick={(e) => { e.stopPropagation(); view(i.id); }} data-testid={`view-invoice-row-${i.id}`} title={`View ${documentLabel}`} aria-label={`View ${documentLabel} ${i.number || (showQuotations ? "quotation" : "draft")}`} className="inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 hover:border-primary hover:text-primary transition-colors">
                       <Eye size={12} />
                     </button>
                     {i.archived ? (
                       <>
                         {canManageInvoices && canAccessInvoiceArchive && <>
-                          <button onClick={(e) => { e.stopPropagation(); restore(i.id); }} data-testid={`restore-invoice-row-${i.id}`} title="Restore invoice" aria-label={`Restore invoice ${i.number || "draft"}`} className="ml-2 inline-flex items-center rounded-lg border border-emerald-200 px-2 py-1 text-emerald-700 hover:bg-emerald-50"><RotateCcw size={12} /></button>
-                          {showArchived && canAccessInvoiceArchive && <button onClick={(e) => { e.stopPropagation(); setPermanentDeleteRequest({ ids: [i.id], invoices: [i], hasPaymentHistory: i.has_payment_history }); }} data-testid={`permanently-delete-invoice-row-${i.id}`} title="Permanently delete invoice" aria-label={`Permanently delete invoice ${i.number || "draft"}`} className="ml-2 inline-flex items-center gap-1 rounded-lg border border-red-200 px-2 py-1 text-red-600 hover:bg-red-50"><Trash2 size={12} /><span>Delete permanently</span></button>}
+                          <button onClick={(e) => { e.stopPropagation(); restore(i.id); }} data-testid={`restore-invoice-row-${i.id}`} title={`Restore ${documentLabel}`} aria-label={`Restore ${documentLabel} ${i.number || (showQuotations ? "quotation" : "draft")}`} className="ml-2 inline-flex items-center rounded-lg border border-emerald-200 px-2 py-1 text-emerald-700 hover:bg-emerald-50"><RotateCcw size={12} /></button>
+                          {showArchived && canAccessInvoiceArchive && <button onClick={(e) => { e.stopPropagation(); setPermanentDeleteRequest({ ids: [i.id], invoices: [i], hasPaymentHistory: i.has_payment_history }); }} data-testid={`permanently-delete-invoice-row-${i.id}`} title={`Permanently delete ${documentLabel}`} aria-label={`Permanently delete ${documentLabel} ${i.number || (showQuotations ? "quotation" : "draft")}`} className="ml-2 inline-flex items-center gap-1 rounded-lg border border-red-200 px-2 py-1 text-red-600 hover:bg-red-50"><Trash2 size={12} /><span>Delete permanently</span></button>}
                         </>}
                       </>
                     ) : i.status !== "void" && (
                       <>
-                      <button onClick={(e) => downloadInvoicePdf(e, i)} disabled={!!pdfBusyId} data-testid={`pdf-invoice-row-${i.id}`} title="Download PDF" aria-label={`Download invoice ${i.number || "draft"} PDF`} className="inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 hover:border-primary hover:text-primary transition-colors disabled:opacity-50">
+                      <button onClick={(e) => downloadInvoicePdf(e, i)} disabled={!!pdfBusyId} data-testid={`pdf-invoice-row-${i.id}`} title="Download PDF" aria-label={`Download ${documentLabel} ${i.number || (showQuotations ? "quotation" : "draft")} PDF`} className="inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 hover:border-primary hover:text-primary transition-colors disabled:opacity-50">
                         <Download size={12} />
                       </button>
                       {i.status !== "draft" && i.status !== "void" && <button
                         onClick={(e) => sendInvoiceViaWhatsApp(e, i)}
                         data-testid={`whatsapp-invoice-row-${i.id}`}
-                        title="Send invoice via WhatsApp"
-                        aria-label={`Send invoice ${i.number || "draft"} via WhatsApp`}
+                        title={`Send ${documentLabel} via WhatsApp`}
+                        aria-label={`Send ${documentLabel} ${i.number || (showQuotations ? "quotation" : "draft")} via WhatsApp`}
                         className="ml-2 inline-flex items-center justify-center rounded-lg border border-emerald-200 bg-white p-1.5 text-emerald-700 hover:bg-emerald-50 transition-colors"
                       >
                         <MessageCircle size={12} />
@@ -1160,8 +1199,8 @@ export default function InvoiceList({ express = false }) {
                       {i.has_share_link && <button
                         onClick={(e) => revokeInvoiceShareLink(e, i)}
                         data-testid={`revoke-whatsapp-invoice-row-${i.id}`}
-                        title="Revoke shared invoice link"
-                        aria-label={`Revoke shared invoice link for ${i.number || "invoice"}`}
+                        title={`Revoke shared ${documentLabel} link`}
+                        aria-label={`Revoke shared ${documentLabel} link for ${i.number || documentLabel}`}
                         className="ml-2 inline-flex items-center justify-center rounded-lg border border-red-200 bg-white p-1.5 text-red-600 hover:bg-red-50 transition-colors"
                       >
                         <Link2Off size={12} />
@@ -1182,8 +1221,8 @@ export default function InvoiceList({ express = false }) {
                     </>
                   )}
                     {canManageInvoices && !i.archived && <>
-                      {isInvoiceOwner && <button onClick={(e) => { e.stopPropagation(); archiveMany([i.id]); }} data-testid={`archive-invoice-row-${i.id}`} title="Archive invoice" aria-label={`Archive invoice ${i.number || "draft"}`} className="ml-2 inline-flex items-center gap-1 rounded-lg border border-amber-200 px-2 py-1 text-amber-700 hover:bg-amber-50"><Archive size={12} /><span>Archive</span></button>}
-                      <button onClick={(e) => { e.stopPropagation(); removeMany([i.id]); }} data-testid={`delete-invoice-row-${i.id}`} title={`Delete invoice ${i.number || "draft"}`} aria-label={`Delete invoice ${i.number || "draft"}`} className="ml-2 inline-flex items-center gap-1 rounded-lg border border-red-200 px-2 py-1 text-red-600 hover:bg-red-50"><Trash2 size={12} /><span>Delete</span></button>
+                      {isInvoiceOwner && <button onClick={(e) => { e.stopPropagation(); archiveMany([i.id]); }} data-testid={`archive-invoice-row-${i.id}`} title={`Archive ${documentLabel}`} aria-label={`Archive ${documentLabel} ${i.number || (showQuotations ? "quotation" : "draft")}`} className="ml-2 inline-flex items-center gap-1 rounded-lg border border-amber-200 px-2 py-1 text-amber-700 hover:bg-amber-50"><Archive size={12} /><span>Archive</span></button>}
+                      <button onClick={(e) => { e.stopPropagation(); removeMany([i.id]); }} data-testid={`delete-invoice-row-${i.id}`} title={`Delete ${documentLabel} ${i.number || (showQuotations ? "quotation" : "draft")}`} aria-label={`Delete ${documentLabel} ${i.number || (showQuotations ? "quotation" : "draft")}`} className="ml-2 inline-flex items-center gap-1 rounded-lg border border-red-200 px-2 py-1 text-red-600 hover:bg-red-50"><Trash2 size={12} /><span>Delete</span></button>
                     </>}</td>
                 </tr>))}</tbody>
             </table>
@@ -1619,16 +1658,16 @@ export default function InvoiceList({ express = false }) {
       <Modal
         open={printPreviewOpen}
         onClose={() => setPrintPreviewOpen(false)}
-        title={`Print preview · ${printPreview.length} invoice(s)`}
+        title={`Print preview · ${printPreview.length} ${documentLabel}(s)`}
         wide
       >
         <div className="space-y-4">
-          <p className="text-sm text-slate-600">Review the selected invoices before opening one browser print dialog for the batch. Cancel here to leave every invoice unchanged.</p>
+          <p className="text-sm text-slate-600">Review the selected {documentLabelPlural} before opening one browser print dialog for the batch. Cancel here to leave every {documentLabel} unchanged.</p>
           {batchPrintResult && <p className="rounded-md border border-blue-200 bg-blue-50 p-3 text-sm font-semibold text-blue-900" role="status" data-testid="batch-print-result">
             Sent to print dialog: {batchPrintResult.printed} · Failed: {batchPrintResult.failed}
           </p>}
           {printPreviewFailures.length > 0 && <div className="rounded-md border border-amber-200 bg-amber-50 p-3" data-testid="batch-print-failures">
-            <p className="text-sm font-semibold text-amber-900">{printPreviewFailures.length} invoice(s) could not be prepared:</p>
+            <p className="text-sm font-semibold text-amber-900">{printPreviewFailures.length} {documentLabel}(s) could not be prepared:</p>
             <ul className="mt-1 list-inside list-disc text-sm text-amber-900">
               {printPreviewFailures.map((failure, index) => <li key={`${failure.id}-${index}`}>{failure.id}: {failure.error}</li>)}
             </ul>

@@ -106,6 +106,7 @@ const INTERCOMPANY_COMPANIES = [
 
 export default function InvoiceEditor({ express = false }) {
   const { user } = useAuth();
+  const isGlobalOwner = !!(user?.is_primary_owner && user?.is_owner && !user?.is_worker);
   const isInvoiceOwner = user?.is_owner || user?.is_company_owner || user?.role === "owner";
   const unifiedPriceList = usesUnifiedPriceList(user?.company_id);
   const priceZonesEnabled = usesPriceZones(user?.company_id);
@@ -894,7 +895,7 @@ export default function InvoiceEditor({ express = false }) {
   const validate = (status) => {
     if (!inv.customer_name.trim()) { toast.error("Enter or select a customer"); return false; }
     if (!id && !inv.made_by.trim()) { toast.error("Made By is required"); return false; }
-    if (isQuotation && (!inv.due_date || inv.due_date < inv.date)) {
+    if (isQuotation && (!inv.due_date || (!isGlobalOwner && inv.due_date < inv.date))) {
       toast.error("Valid Until must be on or after the quotation date");
       return false;
     }
@@ -1648,7 +1649,7 @@ export default function InvoiceEditor({ express = false }) {
                       label="Valid Until"
                       type="date"
                       value={inv.due_date || ""}
-                      min={inv.date}
+                      min={isGlobalOwner ? undefined : inv.date}
                       onChange={(event) => setInv({ ...inv, due_date: event.target.value })}
                       data-testid="quotation-valid-until"
                     />}
@@ -1664,7 +1665,7 @@ export default function InvoiceEditor({ express = false }) {
                       label="Valid Until"
                       type="date"
                       value={inv.due_date || ""}
-                      min={inv.date}
+                      min={isGlobalOwner ? undefined : inv.date}
                       onChange={(event) => setInv({ ...inv, due_date: event.target.value })}
                       data-testid="quotation-valid-until"
                     />}
