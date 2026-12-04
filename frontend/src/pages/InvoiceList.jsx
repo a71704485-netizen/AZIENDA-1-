@@ -9,7 +9,14 @@ import { useAuth } from "@/context/AuthContext";
 import { companyProfileName, usesFreeformInvoiceItems, usesPriceZones } from "@/lib/company";
 import { resolveWhatsAppPhone } from "@/lib/whatsappPhone.mjs";
 import { InvoiceDocument } from "@/components/InvoiceDocument";
+import { QuotationDocument } from "@/components/QuotationDocument";
+import { ExpiredQuotationModal } from "@/components/ExpiredQuotationModal";
 import { elementToPdf, printElements } from "@/lib/pdf";
+import {
+  QUOTATION_STATUS_META,
+  quotationAvailabilityStatus,
+  quotationValidUntil,
+} from "@/lib/quotationMath.mjs";
 
 const receivedInvoicesSeenKey = (companyId) => `received-invoices-seen:${companyId || "default"}`;
 const receivedInvoicesNotifiedKey = (companyId) => `received-invoices-notified:${companyId || "default"}`;
@@ -26,6 +33,9 @@ const receivedInvoiceItemMeasure = (item) => {
     unit: String(item.unit || measure?.[2] || "").trim(),
   };
 };
+const invoiceStatusMeta = (invoice, currentDate) => invoice?.document_type === "quotation"
+  ? QUOTATION_STATUS_META[quotationAvailabilityStatus(invoice.due_date, invoice.date, currentDate)]
+  : STATUS_META[invoice?.status];
 
 export default function InvoiceList({ express = false }) {
   const { user } = useAuth();
@@ -52,7 +62,7 @@ export default function InvoiceList({ express = false }) {
   const [receivedInvoicePdfBusy, setReceivedInvoicePdfBusy] = useState(false);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
-  const [sp] = useSearchParams();
+  const [sp, setSp] = useSearchParams();
   const [q, setQ] = useState(sp.get("q") || "");
   const [debouncedQ, setDebouncedQ] = useState(sp.get("q") || "");
   const [status, setStatus] = useState("all");
@@ -70,6 +80,7 @@ export default function InvoiceList({ express = false }) {
   const [dailyItemsLoading, setDailyItemsLoading] = useState(false);
   const [dailyItemsError, setDailyItemsError] = useState("");
   const [showArchived, setShowArchived] = useState(false);
+  const [showQuotations, setShowQuotations] = useState(() => sp.get("show_quotations") === "1");
   const [page, setPage] = useState(1);
   const [reload, setReload] = useState(0);
   const nav = useNavigate();
@@ -89,6 +100,7 @@ export default function InvoiceList({ express = false }) {
   const [viewCustomer, setViewCustomer] = useState(null);
   const [whatsappDraft, setWhatsappDraft] = useState(null);
   const [pdfDownload, setPdfDownload] = useState(null);
+  const [expiredQuotationPdf, setExpiredQuotationPdf] = useState(null);
   const [pdfBusyId, setPdfBusyId] = useState("");
   const detailRequest = useRef(0);
   const pdfDocumentRef = useRef(null);
@@ -98,12 +110,24 @@ export default function InvoiceList({ express = false }) {
   const activeSectionRef = useRef(section);
   activeSectionRef.current = section;
   const pdfBusyRef = useRef(false);
+  const pendingExpiredQuotationActionRef = useRef(null);
   const pdfDownloadStartedRef = useRef("");
   const batchPrintRefs = useRef(new Map());
   const batchPdfRefs = useRef(new Map());
   const batchPdfDownloadIdRef = useRef(0);
   const batchPdfDownloadStartedRef = useRef(0);
   const listPath = express ? "/express-invoices" : "/invoices";
+  const requestExpiredQuotationConfirmations = (invoices, onProceed, onCancel = () => {}) => {
+    const expired = invoices.filter((invoice) => invoice.document_type === "quotation"
+      && quotationAvailabilityStatus(invoice.due_date, invoice.date, today()) === "expired");
+    if (!expired.length) {
+      onProceed();
+      return false;
+    }
+    pendingExpiredQuotationActionRef.current = { expired, index: 0, onProceed, onCancel };
+    setExpiredQuotationPdf(expired[0]);
+    return true;
+  };
 
   useEffect(() => {
     if (express) return undefined;
@@ -390,6 +414,7 @@ export default function InvoiceList({ express = false }) {
     api.get("/invoices", {
       express,
       include_archived: showArchived && canAccessInvoiceArchive,
+      document_type: showQuotations ? "quotation" : "invoice",
       page,
       page_size: 50,
       q: debouncedQ,
@@ -408,7 +433,7 @@ export default function InvoiceList({ express = false }) {
       if (active) setLoading(false);
     });
     return () => { active = false; };
-  }, [express, showArchived, canAccessInvoiceArchive, page, debouncedQ, status, zone, invoiceDate, user?.company_id, reload]);
+  }, [express, showArchived, showQuotations, canAccessInvoiceArchive, page, debouncedQ, status, zone, invoiceDate, user?.company_id, reload]);
 
   useEffect(() => {
     if (!invoiceSummaryOpen) return undefined;
@@ -517,8 +542,14 @@ export default function InvoiceList({ express = false }) {
     }
   };
 
-  const downloadInvoicePdf = async (event, invoiceRow) => {
-    event.stopPropagation();
+  const downloadInvoicePdf = async (event, invoiceRow, allowExpiredQuotation = false) => {
+    event?.stopPropagation();
+    if (!allowExpiredQuotation
+      && invoiceRow.document_type === "quotation"
+      && quotationAvailabilityStatus(invoiceRow.due_date, invoiceRow.date, today()) === "expired") {
+      setExpiredQuotationPdf(invoiceRow);
+      return;
+    }
     if (pdfBusyRef.current) return;
     pdfBusyRef.current = true;
     pdfDownloadStartedRef.current = "";
@@ -544,6 +575,37 @@ export default function InvoiceList({ express = false }) {
       toast.error(`Could not prepare invoice PDF: ${apiError(error)}`);
     }
   };
+  const proceedWithExpiredQuotationPdf = () => {
+    const pendingAction = pendingExpiredQuotationActionRef.current;
+    if (pendingAction) {
+      if (pendingAction.index + 1 < pendingAction.expired.length) {
+        pendingAction.index += 1;
+        setExpiredQuotationPdf(pendingAction.expired[pendingAction.index]);
+        return;
+      }
+      pendingExpiredQuotationActionRef.current = null;
+      setExpiredQuotationPdf(null);
+      pendingAction.onProceed();
+      return;
+    }
+    const invoice = expiredQuotationPdf;
+    setExpiredQuotationPdf(null);
+    if (invoice) downloadInvoicePdf(null, invoice, true);
+  };
+  const changeExpiredQuotationValidity = () => {
+    const invoiceId = expiredQuotationPdf?.id;
+    const pendingAction = pendingExpiredQuotationActionRef.current;
+    pendingExpiredQuotationActionRef.current = null;
+    setExpiredQuotationPdf(null);
+    pendingAction?.onCancel();
+    if (invoiceId) nav(`${listPath}/${invoiceId}?edit=1`);
+  };
+  const closeExpiredQuotationPrompt = () => {
+    const pendingAction = pendingExpiredQuotationActionRef.current;
+    pendingExpiredQuotationActionRef.current = null;
+    setExpiredQuotationPdf(null);
+    pendingAction?.onCancel();
+  };
 
   useEffect(() => {
     if (!pdfDownload || !pdfDocumentRef.current) return;
@@ -554,11 +616,15 @@ export default function InvoiceList({ express = false }) {
         const { invoice } = pdfDownload;
         await elementToPdf(
           pdfDocumentRef.current,
-          `${documentFilename("Invoice", invoice.customer_name || "Customer", invoice.number || "Draft")}.pdf`,
+          `${documentFilename(
+            invoice.document_type === "quotation" ? "Quotation" : "Invoice",
+            invoice.customer_name || "Customer",
+            invoice.number || (invoice.document_type === "quotation" ? "Quotation" : "Draft"),
+          )}.pdf`,
         );
         setPdfDownload(null);
       } catch (error) {
-        toast.error(`Could not generate the invoice PDF: ${error.message}`);
+        toast.error(`Could not generate the ${pdfDownload.invoice.document_type === "quotation" ? "quotation" : "invoice"} PDF: ${error.message}`);
         setPdfDownload(null);
       } finally {
         pdfBusyRef.current = false;
@@ -607,10 +673,15 @@ export default function InvoiceList({ express = false }) {
     batchPrintRefs.current.clear();
     try {
       const { documents, failures } = await loadInvoiceDocuments(printSel);
-      setPrintPreview(documents);
-      setPrintPreviewFailures(failures);
-      setBatchPrintResult({ printed: 0, failed: failures.length });
-      setPrintPreviewOpen(true);
+      requestExpiredQuotationConfirmations(
+        documents.map(({ invoice }) => invoice),
+        () => {
+          setPrintPreview(documents);
+          setPrintPreviewFailures(failures);
+          setBatchPrintResult({ printed: 0, failed: failures.length });
+          setPrintPreviewOpen(true);
+        },
+      );
     } catch (error) {
       toast.error(`Could not prepare invoice batch: ${apiError(error)}`);
     } finally {
@@ -630,14 +701,20 @@ export default function InvoiceList({ express = false }) {
           : "No selected invoices are ready to download.");
         return;
       }
-      batchPdfRefs.current.clear();
-      batchPdfDownloadStartedRef.current = 0;
-      batchPdfDownloadIdRef.current += 1;
-      setBatchPdfDownload({
-        id: batchPdfDownloadIdRef.current,
-        documents,
-        failures,
-      });
+      requestExpiredQuotationConfirmations(
+        documents.map(({ invoice }) => invoice),
+        () => {
+          batchPdfRefs.current.clear();
+          batchPdfDownloadStartedRef.current = 0;
+          batchPdfDownloadIdRef.current += 1;
+          setBatchPdfDownload({
+            id: batchPdfDownloadIdRef.current,
+            documents,
+            failures,
+          });
+        },
+        () => setBatchDownloadBusy(false),
+      );
       downloadQueued = true;
     } catch (error) {
       toast.error(`Could not download the selected invoices: ${apiError(error)}`);
@@ -660,9 +737,9 @@ export default function InvoiceList({ express = false }) {
           continue;
         }
         const filename = `${documentFilename(
-          "Invoice",
+          invoice.document_type === "quotation" ? "Quotation" : "Invoice",
           invoice.customer_name || "Customer",
-          invoice.number || "Draft",
+          invoice.number || (invoice.document_type === "quotation" ? "Quotation" : "Draft"),
         )}.pdf`;
         try {
           await elementToPdf(element, filename);
@@ -847,9 +924,15 @@ export default function InvoiceList({ express = false }) {
   const pageCount = Math.max(1, Math.ceil(total / 50));
   const rangeStart = total === 0 ? 0 : (page - 1) * 50 + 1;
   const rangeEnd = Math.min(page * 50, total);
+  const statusDate = today();
   return (
     <div>
-      <PageHeader title={express ? "Express Website Invoices" : "Invoices"} subtitle={loading ? "Loading invoices..." : `Showing ${rangeStart}–${rangeEnd} of ${total} invoices`}>
+      <PageHeader
+        title={showQuotations ? "Quotations" : express ? "Express Website Invoices" : "Invoices"}
+        subtitle={loading
+          ? `Loading ${showQuotations ? "quotations" : "invoices"}...`
+          : `Showing ${rangeStart}–${rangeEnd} of ${total} ${showQuotations ? "quotations" : "invoices"}`}
+      >
         <div className="flex w-full flex-col items-end gap-2 sm:w-auto">
           <div className="flex w-full justify-end gap-2">
             <Btn className="whitespace-nowrap" onClick={() => nav(`${listPath}/new`)} data-testid="new-invoice-btn"><Plus size={16} /> Create Invoice</Btn>
@@ -973,11 +1056,11 @@ export default function InvoiceList({ express = false }) {
           <input data-testid="invoice-search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search number or customer..."
             className="w-full rounded-lg border border-input pl-9 pr-3 py-2.5 text-sm outline-none focus:border-primary" />
         </div>
+        <Input label="Invoice date" type="date" value={invoiceDate} onChange={(e) => { setInvoiceDate(e.target.value); setPage(1); }} data-testid="invoice-date-filter" />
         <select value={status} onChange={(e) => { setStatus(e.target.value); setPage(1); }} className="rounded-lg border border-input px-3 py-2.5 text-sm" data-testid="invoice-status-filter">
           <option value="all">All Statuses</option>
           {Object.keys(STATUS_META).map((s) => <option key={s} value={s}>{STATUS_META[s].label}</option>)}
         </select>
-        <Input label="Invoice date" type="date" value={invoiceDate} onChange={(e) => { setInvoiceDate(e.target.value); setPage(1); }} data-testid="invoice-date-filter" />
         {priceZonesEnabled && <select value={zone} onChange={(e) => { setZone(e.target.value); setPage(1); }} className="rounded-lg border border-input px-3 py-2.5 text-sm">
           <option value="all">All Zones</option><option value="1">Zone 1</option><option value="2">Zone 2</option>
         </select>}
@@ -985,9 +1068,29 @@ export default function InvoiceList({ express = false }) {
             <input type="checkbox" checked={showArchived} onChange={(e) => { setShowArchived(e.target.checked); setPage(1); }} />
             Show archived invoices
         </label>}
+        <label className="flex items-center gap-2 text-sm text-slate-600">
+          <input
+            type="checkbox"
+            checked={showQuotations}
+            onChange={(event) => {
+              const checked = event.target.checked;
+              setShowQuotations(checked);
+              setStatus("all");
+              setPage(1);
+              setSp((current) => {
+                const next = new URLSearchParams(current);
+                if (checked) next.set("show_quotations", "1");
+                else next.delete("show_quotations");
+                return next;
+              }, { replace: true });
+            }}
+            data-testid="show-quotations-toggle"
+          />
+          Show Quotations
+        </label>
       </Card>
       <p className="mb-3 text-sm text-slate-600" data-testid="batch-print-instructions">
-        To print multiple invoices together, select the checkboxes in the first column, then click <strong>Print Selected</strong>.
+        To print multiple {showQuotations ? "quotations" : "invoices"} together, select the checkboxes in the first column, then click <strong>Print Selected</strong>.
       </p>
 
       {canManageInvoices && (!showArchived || canAccessInvoiceArchive) && sel.length > 0 && <div className="flex items-center justify-between rounded-xl border border-amber-200 bg-amber-50 px-4 py-2" data-testid="bulk-bar">
@@ -997,10 +1100,10 @@ export default function InvoiceList({ express = false }) {
         </Btn>
       </div>}
       {printSel.length > 0 && <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50 px-4 py-2" data-testid="batch-print-bar">
-        <span className="text-sm font-semibold text-blue-900">{printSel.length} invoice(s) selected</span>
+        <span className="text-sm font-semibold text-blue-900">{printSel.length} {showQuotations ? "quotation(s)" : "invoice(s)"} selected</span>
         <div className="flex flex-wrap gap-2">
           <Btn variant="outline" onClick={downloadSelectedInvoices} disabled={printPreviewLoading || batchDownloadBusy} data-testid="download-selected-invoices">
-            <Download size={15} /> {printPreviewLoading ? "Preparing invoices..." : batchDownloadBusy ? "Downloading..." : "Download PDFs separately"}
+            <Download size={15} /> {printPreviewLoading ? `Preparing ${showQuotations ? "quotations" : "invoices"}...` : batchDownloadBusy ? "Downloading..." : "Download PDFs separately"}
           </Btn>
           <Btn onClick={prepareBatchPrint} disabled={printPreviewLoading || batchDownloadBusy} data-testid="print-selected-invoices">
             <Printer size={15} /> {printPreviewLoading ? "Preparing preview..." : "Print Selected"}
@@ -1009,18 +1112,18 @@ export default function InvoiceList({ express = false }) {
       </div>}
 
       <Card className="overflow-hidden">
-        {loading ? <p className="p-6 text-sm text-slate-400" role="status">Loading invoices...</p> : list.length === 0 ? <Empty icon={FileText} title="No invoices found" hint="Create your first invoice to get started." /> : (
+        {loading ? <p className="p-6 text-sm text-slate-400" role="status">Loading {showQuotations ? "quotations" : "invoices"}...</p> : list.length === 0 ? <Empty icon={FileText} title={`No ${showQuotations ? "quotations" : "invoices"} found`} hint={`Create your first ${showQuotations ? "quotation" : "invoice"} to get started.`} /> : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead><tr className="text-left text-xs text-slate-400 bg-slate-50 border-b border-border">
                 <th className="px-3 py-3 w-8" title="Select for printing"><input type="checkbox" className="h-5 w-5 accent-primary" checked={list.length > 0 && list.every((invoice) => printSel.includes(invoice.id))} onChange={(event) => setPrintSel((current) => event.target.checked ? [...new Set([...current, ...list.map((invoice) => invoice.id)])] : current.filter((id) => !list.some((invoice) => invoice.id === id)))} aria-label="Select all invoices on this page for printing" data-testid="select-all-invoices-for-print" /></th>
-                {canManageInvoices && <th className="px-3 py-3 w-8"><input type="checkbox" checked={sel.length > 0 && sel.length === list.filter((i) => showArchived ? i.archived : !i.archived && i.status === "draft").length} onChange={(e) => setSel(e.target.checked ? list.filter((i) => showArchived ? i.archived : !i.archived && i.status === "draft").map((i) => i.id) : [])} data-testid="select-all-invoices" /></th>}<th className="px-4 py-3 font-semibold">Invoice</th><th className="px-4 font-semibold">Customer</th><th className="px-4 font-semibold">Date</th><th className="px-4 font-semibold">Due</th>{priceZonesEnabled && <th className="px-4 font-semibold">Zone</th>}<th className="px-4 font-semibold text-right">Total</th><th className="px-4 font-semibold text-right">Paid</th><th className="px-4 font-semibold text-right">Balance</th><th className="px-4 font-semibold text-center">Status</th><th className="px-4 font-semibold text-right">Actions</th>
+                {canManageInvoices && <th className="px-3 py-3 w-8"><input type="checkbox" checked={sel.length > 0 && sel.length === list.filter((i) => showArchived ? i.archived : !i.archived && i.status === "draft").length} onChange={(e) => setSel(e.target.checked ? list.filter((i) => showArchived ? i.archived : !i.archived && i.status === "draft").map((i) => i.id) : [])} data-testid="select-all-invoices" /></th>}<th className="px-4 py-3 font-semibold">{showQuotations ? "Quotations" : "Invoice"}</th><th className="px-4 font-semibold">Customer</th><th className="px-4 font-semibold">Date</th><th className="px-4 font-semibold">Due</th>{priceZonesEnabled && <th className="px-4 font-semibold">Zone</th>}<th className="px-4 font-semibold text-right">Total</th><th className="px-4 font-semibold text-right">Paid</th><th className="px-4 font-semibold text-right">Balance</th><th className="px-4 font-semibold text-center">Status</th><th className="px-4 font-semibold text-right">Actions</th>
               </tr></thead>
               <tbody>{list.map((i) => (
                 <tr key={i.id} className="border-b border-border/60 hover:bg-slate-50 cursor-pointer" onClick={() => i.archived ? view(i.id) : nav(`${listPath}/${i.id}`)} data-testid={`invoice-row-${i.id}`}>
                   <td className="px-3" onClick={(event) => event.stopPropagation()}><input type="checkbox" className="h-5 w-5 accent-primary" checked={printSel.includes(i.id)} onChange={() => togglePrintSelection(i.id)} aria-label={`Select invoice ${i.number || "draft"} for printing`} data-testid={`select-invoice-for-print-${i.id}`} /></td>
                   {canManageInvoices && <td className="px-3" onClick={(e) => e.stopPropagation()}>{(showArchived ? i.archived : !i.archived && i.status === "draft") && <input type="checkbox" checked={sel.includes(i.id)} onChange={() => toggle(i.id)} data-testid={`select-invoice-${i.id}`} />}</td>}
-                  <td className="px-4 py-3 font-mono font-semibold text-slate-700">{i.number || "DRAFT"}{i.document_type === "quotation" && <span className="ml-2 inline-block rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-800 font-sans">Quotation</span>}{i.archived && <span className="ml-2 inline-block rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800 font-sans">Archived</span>}{i.opening_balance && <span className="ml-2 inline-block rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 text-[10px] font-semibold text-violet-700 font-sans" data-testid={`opening-badge-${i.id}`}>Opening Balance</span>}</td>
+                  <td className="px-4 py-3 font-mono font-semibold text-slate-700">{i.number || (i.document_type === "quotation" ? "Quotation" : "DRAFT")}{i.archived && <span className="ml-2 inline-block rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800 font-sans">Archived</span>}{i.opening_balance && <span className="ml-2 inline-block rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 text-[10px] font-semibold text-violet-700 font-sans" data-testid={`opening-badge-${i.id}`}>Opening Balance</span>}</td>
                   <td className="px-4 text-slate-600">{i.customer_name}{i.customer_deleted && <Badge cls="ml-2 border-red-200 bg-red-50 text-red-700">Deleted customer</Badge>}</td>
                   <td className="px-4 text-slate-500">{fmtDate(i.date)}</td>
                   <td className="px-4 text-slate-500">{fmtDate(i.due_date)}</td>
@@ -1028,7 +1131,7 @@ export default function InvoiceList({ express = false }) {
                   <td className="px-4 text-right font-mono text-slate-700">{fmtMoney(i.total)}</td>
                   <td className="px-4 text-right font-mono text-emerald-600">{fmtMoney(i.amount_paid)}</td>
                   <td className="px-4 text-right font-mono text-red-600">{fmtMoney(i.outstanding)}</td>
-                  <td className="px-4 text-center"><Badge cls={STATUS_META[i.status]?.cls}>{STATUS_META[i.status]?.label}</Badge></td>
+                  <td className="px-4 text-center"><Badge cls={invoiceStatusMeta(i, statusDate)?.cls}>{invoiceStatusMeta(i, statusDate)?.label}</Badge></td>
                   <td className="px-4 text-right">
                     <button onClick={(e) => { e.stopPropagation(); view(i.id); }} data-testid={`view-invoice-row-${i.id}`} title="View invoice" aria-label={`View invoice ${i.number || "draft"}`} className="inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 hover:border-primary hover:text-primary transition-colors">
                       <Eye size={12} />
@@ -1089,7 +1192,7 @@ export default function InvoiceList({ express = false }) {
       </Card>
       <div className="mt-4 flex flex-wrap items-center justify-between gap-3" data-testid="invoice-pagination">
         <p className="text-sm text-slate-500">
-          Showing {rangeStart}–{rangeEnd} of {total.toLocaleString()} invoices
+          Showing {rangeStart}–{rangeEnd} of {total.toLocaleString()} {showQuotations ? "quotations" : "invoices"}
         </p>
         <div className="flex items-center gap-2">
           <Btn variant="outline" disabled={loading || page <= 1} onClick={() => setPage((current) => Math.max(1, current - 1))} data-testid="invoice-previous-page">Previous</Btn>
@@ -1259,7 +1362,7 @@ export default function InvoiceList({ express = false }) {
               ] : []),
               ["Reference", viewInvoice.reference],
               ["Destination", viewInvoice.destination],
-              ["Status", STATUS_META[viewInvoice.status]?.label || viewInvoice.status],
+              ["Status", invoiceStatusMeta(viewInvoice, statusDate)?.label || viewInvoice.status],
               ["Tax Rate", viewInvoice.tax_enabled ? `${viewInvoice.tax_rate}%` : ""],
               ["Related Orders", viewInvoice.order_ids?.join(", ")],
               ["Invoice Type", viewInvoice.opening_balance ? "Opening Balance" : "Standard"],
@@ -1533,28 +1636,45 @@ export default function InvoiceList({ express = false }) {
           <div className="max-h-[65vh] space-y-5 overflow-auto rounded-lg bg-slate-100 p-3">
             {printPreview.map((document, index) => <section key={document.invoice.id} className="overflow-x-auto border border-slate-200 bg-white shadow-sm" data-testid={`batch-print-preview-${document.invoice.id}`}>
               <p className="sticky left-0 z-10 bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-700">
-                {document.invoice.number || "DRAFT"} · {document.invoice.customer_name || "Customer"}
+                {document.invoice.number || (document.invoice.document_type === "quotation" ? "Quotation" : "DRAFT")} · {document.invoice.customer_name || "Customer"}
               </p>
-              <InvoiceDocument
-                ref={(element) => {
-                  if (element) batchPrintRefs.current.set(index, element);
-                  else batchPrintRefs.current.delete(index);
-                }}
-                inv={document.invoice}
-                totals={{
-                  subtotal: Number(document.invoice.subtotal) || 0,
-                  tax: Number(document.invoice.tax_amount) || 0,
-                  total: Number(document.invoice.total) || 0,
-                  outstanding: Number(document.invoice.outstanding) || 0,
-                }}
-                customer={document.customer}
-                settings={document.settings}
-                previousInvoices={document.invoice.previous_invoices_pending || []}
-                customerBalanceBeforeInvoice={Number(document.invoice.customer_balance_before_invoice) || 0}
-                showCustomerBalance={document.invoice.include_previous_balance !== false
-                  && document.invoice.customer_balance_before_invoice != null}
-                printTemplate={document.printTemplate}
-              />
+              {document.invoice.document_type === "quotation"
+                ? <QuotationDocument
+                  ref={(element) => {
+                    if (element) batchPrintRefs.current.set(index, element);
+                    else batchPrintRefs.current.delete(index);
+                  }}
+                  inv={document.invoice}
+                  totals={{
+                    subtotal: Number(document.invoice.subtotal) || 0,
+                    tax: Number(document.invoice.tax_amount) || 0,
+                    total: Number(document.invoice.total) || 0,
+                    outstanding: Number(document.invoice.outstanding) || 0,
+                  }}
+                  customer={document.customer}
+                  settings={document.settings}
+                  profileName={companyProfileName(user?.company_id)}
+                />
+                : <InvoiceDocument
+                  ref={(element) => {
+                    if (element) batchPrintRefs.current.set(index, element);
+                    else batchPrintRefs.current.delete(index);
+                  }}
+                  inv={document.invoice}
+                  totals={{
+                    subtotal: Number(document.invoice.subtotal) || 0,
+                    tax: Number(document.invoice.tax_amount) || 0,
+                    total: Number(document.invoice.total) || 0,
+                    outstanding: Number(document.invoice.outstanding) || 0,
+                  }}
+                  customer={document.customer}
+                  settings={document.settings}
+                  previousInvoices={document.invoice.previous_invoices_pending || []}
+                  customerBalanceBeforeInvoice={Number(document.invoice.customer_balance_before_invoice) || 0}
+                  showCustomerBalance={document.invoice.include_previous_balance !== false
+                    && document.invoice.customer_balance_before_invoice != null}
+                  printTemplate={document.printTemplate}
+                />}
             </section>)}
             {!printPreview.length && <p className="p-5 text-sm text-slate-500">No invoice previews are available.</p>}
           </div>
@@ -1567,49 +1687,89 @@ export default function InvoiceList({ express = false }) {
         </div>
       </Modal>
       {pdfDownload && <div className="invoice-pdf-renderer" aria-hidden="true">
-        <InvoiceDocument
-          ref={pdfDocumentRef}
-          inv={pdfDownload.invoice}
-          totals={{
-            subtotal: Number(pdfDownload.invoice.subtotal) || 0,
-            tax: Number(pdfDownload.invoice.tax_amount) || 0,
-            total: Number(pdfDownload.invoice.total) || 0,
-            outstanding: Number(pdfDownload.invoice.outstanding) || 0,
-          }}
-          customer={pdfDownload.customer}
-          settings={pdfDownload.settings}
-          printTemplate={pdfDownload.printTemplate}
-          previousInvoices={pdfDownload.invoice.previous_invoices_pending || []}
-          customerBalanceBeforeInvoice={Number(pdfDownload.invoice.customer_balance_before_invoice) || 0}
-          showCustomerBalance={pdfDownload.invoice.include_previous_balance !== false
-            && pdfDownload.invoice.customer_balance_before_invoice != null}
-        />
+        {pdfDownload.invoice.document_type === "quotation"
+          ? <QuotationDocument
+            ref={pdfDocumentRef}
+            inv={pdfDownload.invoice}
+            totals={{
+              subtotal: Number(pdfDownload.invoice.subtotal) || 0,
+              tax: Number(pdfDownload.invoice.tax_amount) || 0,
+              total: Number(pdfDownload.invoice.total) || 0,
+              outstanding: Number(pdfDownload.invoice.outstanding) || 0,
+            }}
+            customer={pdfDownload.customer}
+            settings={pdfDownload.settings}
+            profileName={companyProfileName(user?.company_id)}
+          />
+          : <InvoiceDocument
+            ref={pdfDocumentRef}
+            inv={pdfDownload.invoice}
+            totals={{
+              subtotal: Number(pdfDownload.invoice.subtotal) || 0,
+              tax: Number(pdfDownload.invoice.tax_amount) || 0,
+              total: Number(pdfDownload.invoice.total) || 0,
+              outstanding: Number(pdfDownload.invoice.outstanding) || 0,
+            }}
+            customer={pdfDownload.customer}
+            settings={pdfDownload.settings}
+            printTemplate={pdfDownload.printTemplate}
+            previousInvoices={pdfDownload.invoice.previous_invoices_pending || []}
+            customerBalanceBeforeInvoice={Number(pdfDownload.invoice.customer_balance_before_invoice) || 0}
+            showCustomerBalance={pdfDownload.invoice.include_previous_balance !== false
+              && pdfDownload.invoice.customer_balance_before_invoice != null}
+          />}
       </div>}
       {batchPdfDownload && <div className="invoice-pdf-renderer" aria-hidden="true">
         {batchPdfDownload.documents.map((document, index) => (
-          <InvoiceDocument
-            key={`${batchPdfDownload.id}-${document.invoice.id}`}
-            ref={(element) => {
-              if (element) batchPdfRefs.current.set(index, element);
-              else batchPdfRefs.current.delete(index);
-            }}
-            inv={document.invoice}
-            totals={{
-              subtotal: Number(document.invoice.subtotal) || 0,
-              tax: Number(document.invoice.tax_amount) || 0,
-              total: Number(document.invoice.total) || 0,
-              outstanding: Number(document.invoice.outstanding) || 0,
-            }}
-            customer={document.customer}
-            settings={document.settings}
-            printTemplate={document.printTemplate}
-            previousInvoices={document.invoice.previous_invoices_pending || []}
-            customerBalanceBeforeInvoice={Number(document.invoice.customer_balance_before_invoice) || 0}
-            showCustomerBalance={document.invoice.include_previous_balance !== false
-              && document.invoice.customer_balance_before_invoice != null}
-          />
+          document.invoice.document_type === "quotation"
+            ? <QuotationDocument
+              key={`${batchPdfDownload.id}-${document.invoice.id}`}
+              ref={(element) => {
+                if (element) batchPdfRefs.current.set(index, element);
+                else batchPdfRefs.current.delete(index);
+              }}
+              inv={document.invoice}
+              totals={{
+                subtotal: Number(document.invoice.subtotal) || 0,
+                tax: Number(document.invoice.tax_amount) || 0,
+                total: Number(document.invoice.total) || 0,
+                outstanding: Number(document.invoice.outstanding) || 0,
+              }}
+              customer={document.customer}
+              settings={document.settings}
+              profileName={companyProfileName(user?.company_id)}
+            />
+            : <InvoiceDocument
+              key={`${batchPdfDownload.id}-${document.invoice.id}`}
+              ref={(element) => {
+                if (element) batchPdfRefs.current.set(index, element);
+                else batchPdfRefs.current.delete(index);
+              }}
+              inv={document.invoice}
+              totals={{
+                subtotal: Number(document.invoice.subtotal) || 0,
+                tax: Number(document.invoice.tax_amount) || 0,
+                total: Number(document.invoice.total) || 0,
+                outstanding: Number(document.invoice.outstanding) || 0,
+              }}
+              customer={document.customer}
+              settings={document.settings}
+              printTemplate={document.printTemplate}
+              previousInvoices={document.invoice.previous_invoices_pending || []}
+              customerBalanceBeforeInvoice={Number(document.invoice.customer_balance_before_invoice) || 0}
+              showCustomerBalance={document.invoice.include_previous_balance !== false
+                && document.invoice.customer_balance_before_invoice != null}
+            />
         ))}
       </div>}
+      <ExpiredQuotationModal
+        key={expiredQuotationPdf?.id || "none"}
+        open={!!expiredQuotationPdf}
+        validUntil={expiredQuotationPdf?.due_date || quotationValidUntil(expiredQuotationPdf?.date)}
+        onProceed={proceedWithExpiredQuotationPdf}
+        onChangeDate={changeExpiredQuotationValidity}
+        onClose={closeExpiredQuotationPrompt}
+      />
     </div>
   );
 }

@@ -1,5 +1,7 @@
 import { useEffect, useState, useMemo, useRef } from "react";
 import { InvoiceDocument } from "@/components/InvoiceDocument";
+import { QuotationDocument } from "@/components/QuotationDocument";
+import { ExpiredQuotationModal } from "@/components/ExpiredQuotationModal";
 import { DeliveryNote, orderLines } from "@/components/DeliveryNote";
 import { elementToPdf, printElement } from "@/lib/pdf";
 import { useParams, useNavigate, useSearchParams } from "react-router-dom";
@@ -10,6 +12,7 @@ import {
   defaultInvoicePaymentTerms,
   includePreviousInvoiceBalanceByDefault,
   invoiceCustomerBalanceLabels,
+  companyProfileName,
   usesFreeformInvoiceItems,
   usesPriceZones,
   usesUnifiedPriceList,
@@ -17,6 +20,11 @@ import {
 import { PAYMENT_METHODS } from "@/lib/paymentMethods";
 import { availableAdvancePayment } from "@/lib/advancePayments.mjs";
 import { canReinstateInvoicePayment, invoicePaymentActionPath } from "@/lib/paymentActions.mjs";
+import {
+  QUOTATION_STATUS_META,
+  quotationAvailabilityStatus,
+  quotationValidUntil,
+} from "@/lib/quotationMath.mjs";
 import { useAuth } from "@/context/AuthContext";
 import { Card, Btn, Input, Select, Textarea, Badge, Modal } from "@/components/common";
 import { Copy, Download, Save, Send, CreditCard, Plus, Trash2, ArrowLeft, Ban, Printer, AlertTriangle, Pencil, X, History, Eye, EyeOff, Archive, Check, SlidersHorizontal } from "lucide-react";
@@ -105,11 +113,15 @@ export default function InvoiceEditor({ express = false }) {
   const makeEmptyItem = () => emptyItem(freeformInvoiceItems ? "" : undefined);
   const { id } = useParams();
   const nav = useNavigate();
+  const [sp, setSp] = useSearchParams();
+  const initialDate = today();
+  const isNewQuotation = !id && sp.get("quotation") === "1";
   const invoicesPath = express ? "/express-invoices" : "/invoices";
   const [customers, setCustomers] = useState([]);
   const [zoneFromLastInvoice, setZoneFromLastInvoice] = useState(false);
   const [drivers, setDrivers] = useState([]);
   const [deliveryNotes, setDeliveryNotes] = useState([]);
+  const [quotations, setQuotations] = useState([]);
   const [loadingDeliveryNotes, setLoadingDeliveryNotes] = useState(false);
   const [selectedDeliveryNote, setSelectedDeliveryNote] = useState("");
   const [previousInvoices, setPreviousInvoices] = useState([]);
@@ -123,7 +135,8 @@ export default function InvoiceEditor({ express = false }) {
   const [settings, setSettings] = useState({});
   const [intercompanyRecipientId, setIntercompanyRecipientId] = useState("");
   const [inv, setInv] = useState({
-    customer_id: "", customer_name: "", customer_phone: "", customer_city: "", date: today(), due_date: today(), zone: 1,
+    customer_id: "", customer_name: "", customer_phone: "", customer_city: "", date: initialDate,
+    due_date: isNewQuotation ? quotationValidUntil(initialDate) : initialDate, zone: 1,
     payment_terms: defaultInvoicePaymentTerms(user?.company_id), reference: "", notes: "", items: [makeEmptyItem()],
     discount: 0, extra_charges: 0, delivery_fee: 0,
     made_by: user?.is_worker ? (user.name || user.username || user.email || "") : "",
@@ -142,14 +155,17 @@ export default function InvoiceEditor({ express = false }) {
   const [pendingUnmatchedStock, setPendingUnmatchedStock] = useState(null);
   const [downloadIssuedDraft, setDownloadIssuedDraft] = useState(false);
   const [pdfAutoDownload, setPdfAutoDownload] = useState(false);
+  const [expiredQuotationPromptOpen, setExpiredQuotationPromptOpen] = useState(false);
   const docRef = useRef(null);
   const zoneLookupRef = useRef(0);
   const advancePaymentCustomerRef = useRef("");
   const saveLockRef = useRef(false);
   const pdfBusyRef = useRef(false);
+  const expiredQuotationPdfConfirmedRef = useRef(false);
   const [pdfBusy, setPdfBusy] = useState(false);
-  const [sp, setSp] = useSearchParams();
   const isQuotation = inv.document_type === "quotation" || (!id && sp.get("quotation") === "1");
+  const quotationIsExpired = () => isQuotation
+    && quotationAvailabilityStatus(inv.due_date, inv.date, today()) === "expired";
   const [editing, setEditing] = useState(false);
   const [snapshot, setSnapshot] = useState(null);
   const [editAuthOpen, setEditAuthOpen] = useState(false);
@@ -186,7 +202,11 @@ export default function InvoiceEditor({ express = false }) {
     Promise.all([api.get("/customers"), api.getUncached("/prices"), api.get("/settings"), api.get("/drivers")])
       .then(([c, p, s, d]) => {
         setCustomers(c); setPrices(p); setSettings(s); setDrivers(d.filter((driver) => driver.active !== false));
-        if (!id) setInv((prev) => ({ ...prev, tax_enabled: s.tax_enabled, tax_rate: s.tax_rate }));
+        if (!id) setInv((prev) => ({
+          ...prev,
+          tax_enabled: sp.get("quotation") === "1" ? true : s.tax_enabled,
+          tax_rate: s.tax_rate,
+        }));
       })
       .catch((error) => toast.error(apiError(error)));
     api.getUncached("/stock")
@@ -246,22 +266,30 @@ export default function InvoiceEditor({ express = false }) {
   useEffect(() => {
     if (id) {
       setDeliveryNotes([]);
+      setQuotations([]);
       setSelectedDeliveryNote("");
       return undefined;
     }
 
     let active = true;
     setLoadingDeliveryNotes(true);
-    api.getUncached("/orders")
+    const deliveryNotesRequest = api.getUncached("/orders")
       .then((orders) => {
         if (active) setDeliveryNotes((orders || []).filter((order) => order.status !== "Cancelled" && !order.invoice_id));
       })
       .catch((error) => {
         if (active) toast.error(`Could not load delivery notes: ${apiError(error)}`);
-      })
-      .finally(() => {
-        if (active) setLoadingDeliveryNotes(false);
       });
+    const quotationsRequest = api.getUncached("/invoices", { document_type: "quotation" })
+      .then((items) => {
+        if (active) setQuotations(items || []);
+      })
+      .catch((error) => {
+        if (active) toast.error(`Could not load quotations: ${apiError(error)}`);
+      });
+    Promise.all([deliveryNotesRequest, quotationsRequest]).finally(() => {
+      if (active) setLoadingDeliveryNotes(false);
+    });
 
     return () => { active = false; };
   }, [id]);
@@ -631,17 +659,20 @@ export default function InvoiceEditor({ express = false }) {
     if (!c.city && !isQuotation) toast.info("This customer has no saved city. Please confirm the delivery destination.");
   };
 
-  const loadDeliveryNote = async (orderId) => {
+  const loadSourceDocument = async (sourceKey) => {
     const lookupId = ++zoneLookupRef.current;
     setZoneFromLastInvoice(false);
-    setSelectedDeliveryNote(orderId);
-    if (!orderId) return;
-    const order = deliveryNotes.find((item) => item.id === orderId);
+    setSelectedDeliveryNote(sourceKey);
+    if (!sourceKey) return;
+    const [sourceType, sourceId] = sourceKey.split(":", 2);
+    const isQuotationSource = sourceType === "quotation";
+    const order = (isQuotationSource ? quotations : deliveryNotes).find((item) => item.id === sourceId);
     if (!order) return;
 
     const hasInvoiceData = !!inv.customer_id || !!inv.customer_name
       || (inv.items || []).some((item) => item.size || item.description);
-    if (hasInvoiceData && !window.confirm("Replace the current customer and products with the selected delivery note?")) {
+    const sourceLabel = isQuotationSource ? "quotation" : "delivery note";
+    if (hasInvoiceData && !window.confirm(`Replace the current customer and products with the selected ${sourceLabel}?`)) {
       setSelectedDeliveryNote("");
       return;
     }
@@ -686,7 +717,7 @@ export default function InvoiceEditor({ express = false }) {
     }));
     setCustomerInvoicePrices(savedPrices || []);
     setZoneFromLastInvoice(priceZonesEnabled && lastZone.fromLastInvoice);
-    toast.success(`Loaded customer and products from delivery note ${order.reference}`);
+    toast.success(`Loaded customer and products from ${sourceLabel} ${isQuotationSource ? order.number || "draft" : order.reference}`);
   };
 
   const setCustomerName = (name) => {
@@ -863,6 +894,10 @@ export default function InvoiceEditor({ express = false }) {
   const validate = (status) => {
     if (!inv.customer_name.trim()) { toast.error("Enter or select a customer"); return false; }
     if (!id && !inv.made_by.trim()) { toast.error("Made By is required"); return false; }
+    if (isQuotation && (!inv.due_date || inv.due_date < inv.date)) {
+      toast.error("Valid Until must be on or after the quotation date");
+      return false;
+    }
     if (Number(inv.delivery_fee || 0) < 0 || !Number.isFinite(Number(inv.delivery_fee || 0))) { toast.error("Delivery Fee must be a valid non-negative amount"); return false; }
     if (inv.assigned_driver_id && !drivers.some((driver) => driver.id === inv.assigned_driver_id)) { toast.error("Select an eligible driver"); return false; }
     const enteredItems = inv.items.filter((item) => item.category?.trim() || item.size?.trim() || item.description?.trim());
@@ -1339,7 +1374,16 @@ export default function InvoiceEditor({ express = false }) {
       if (automatic) setPdfAutoDownload(false);
     }
   };
-  const downloadPDF = async () => {
+  const downloadPDF = async (allowExpiredQuotation = false) => {
+    const proceedExpiredQuotation = allowExpiredQuotation === true;
+    if (quotationIsExpired() && !proceedExpiredQuotation) {
+      expiredQuotationPdfConfirmedRef.current = false;
+      setExpiredQuotationPromptOpen(true);
+      return;
+    }
+    if (isQuotation && proceedExpiredQuotation && !id && quotationIsExpired()) {
+      expiredQuotationPdfConfirmedRef.current = true;
+    }
     if (!id) {
       await save(isQuotation ? "draft" : "issued", null, true);
       return;
@@ -1369,6 +1413,24 @@ export default function InvoiceEditor({ express = false }) {
       false,
       true,
     );
+  };
+  const proceedWithExpiredQuotationPdf = () => {
+    setExpiredQuotationPromptOpen(false);
+    downloadPDF(true);
+  };
+  const changeExpiredQuotationValidity = () => {
+    setExpiredQuotationPromptOpen(false);
+    if (id && !editing) startEdit();
+    window.setTimeout(() => {
+      document.querySelector('[data-testid="quotation-valid-until"]')?.scrollIntoView({
+        behavior: "smooth",
+        block: "center",
+      });
+    }, 0);
+  };
+  const returnToQuotations = () => {
+    setExpiredQuotationPromptOpen(false);
+    nav("/invoices?show_quotations=1");
   };
   const savedCustomer = customers.find((c) => c.id === inv.customer_id) || {};
   const custObj = {
@@ -1417,15 +1479,20 @@ export default function InvoiceEditor({ express = false }) {
   useEffect(() => {
     if (id && inv.id === id && customers.length && sp.get("pdf") === "1") {
       setSp({}, { replace: true });
-      setPdfAutoDownload(true);
-      runPdfDownload(
-        docRef.current,
-        `${documentFilename(isQuotation ? "Quotation" : "Invoice", inv.customer_name || "Customer", inv.number || "Draft")}.pdf`,
-        "",
-        isQuotation ? "Could not generate the quotation PDF" : "Could not generate the invoice PDF",
-        false,
-        true,
-      );
+      if (quotationIsExpired() && !expiredQuotationPdfConfirmedRef.current) {
+        setExpiredQuotationPromptOpen(true);
+      } else {
+        expiredQuotationPdfConfirmedRef.current = false;
+        setPdfAutoDownload(true);
+        runPdfDownload(
+          docRef.current,
+          `${documentFilename(isQuotation ? "Quotation" : "Invoice", inv.customer_name || "Customer", inv.number || "Draft")}.pdf`,
+          "",
+          isQuotation ? "Could not generate the quotation PDF" : "Could not generate the invoice PDF",
+          false,
+          true,
+        );
+      }
     }
     if (id && inv.id === id && customers.length && sp.get("delivery-note") === "1") {
       setSp({}, { replace: true });
@@ -1436,6 +1503,11 @@ export default function InvoiceEditor({ express = false }) {
   useEffect(() => {
     if (!downloadIssuedDraft || (inv.status !== "issued" && !isQuotation)) return;
     setDownloadIssuedDraft(false);
+    if (quotationIsExpired() && !expiredQuotationPdfConfirmedRef.current) {
+      setExpiredQuotationPromptOpen(true);
+      return;
+    }
+    expiredQuotationPdfConfirmedRef.current = false;
     runPdfDownload(
       docRef.current,
       `${documentFilename(isQuotation ? "Quotation" : "Invoice", inv.customer_name || "Customer", inv.number || "Draft")}.pdf`,
@@ -1445,9 +1517,20 @@ export default function InvoiceEditor({ express = false }) {
       true,
     );
   }, [downloadIssuedDraft, inv, isQuotation]);
-  const printInvoice = () => { if (!printElement(docRef.current, inv.number || (isQuotation ? "Quotation" : "Invoice"))) toast.error("Allow pop-ups to print"); };
+  const printInvoice = () => {
+    if (quotationIsExpired()) {
+      expiredQuotationPdfConfirmedRef.current = false;
+      setExpiredQuotationPromptOpen(true);
+      return;
+    }
+    if (!printElement(docRef.current, inv.number || (isQuotation ? "Quotation" : "Invoice"))) {
+      toast.error("Allow pop-ups to print");
+    }
+  };
 
-  const st = STATUS_META[inv.status] || STATUS_META.draft;
+  const st = isQuotation
+    ? QUOTATION_STATUS_META[quotationAvailabilityStatus(inv.due_date, inv.date, today())]
+    : STATUS_META[inv.status] || STATUS_META.draft;
 
   return (
     <div className={pdfAutoDownload ? "invoice-auto-download" : ""} aria-busy={pdfAutoDownload}>
@@ -1502,15 +1585,22 @@ export default function InvoiceEditor({ express = false }) {
               <Card className="p-5"><h3 className="font-bold text-slate-800 font-display mb-4 flex items-center gap-2">1. Customer Information</h3>
                 <div className="space-y-4">
                 {!id && <Select
-                  label="Load from Delivery Note"
+                  label="Load from Delivery Note/Quotation"
                   value={selectedDeliveryNote}
-                  onChange={(event) => loadDeliveryNote(event.target.value)}
+                  onChange={(event) => loadSourceDocument(event.target.value)}
                   disabled={loadingDeliveryNotes}
                   data-testid="invoice-delivery-note-select"
                 >
-                  <option value="">{loadingDeliveryNotes ? "Loading delivery notes..." : "Select a delivery note..."}</option>
-                  {deliveryNotes.map((order) => <option key={order.id} value={order.id}>
+                  <option value="">{loadingDeliveryNotes ? "Loading delivery notes and quotations..." : "Select a delivery note or quotation..."}</option>
+                  {deliveryNotes.map((order) => <option key={`delivery-note:${order.id}`} value={`delivery-note:${order.id}`}>
                     {order.reference} · {order.customer_name || "Customer"}{order.expected_ship_date ? ` · ${order.expected_ship_date}` : ""}
+                  </option>)}
+                  {quotations.map((quotation) => <option
+                    key={`quotation:${quotation.id}`}
+                    value={`quotation:${quotation.id}`}
+                    style={{ fontWeight: 700 }}
+                  >
+                    Quotation · {quotation.number || "DRAFT"} · {quotation.customer_name || "Customer"}{quotation.date ? ` · ${quotation.date}` : ""}
                   </option>)}
                 </Select>}
                 <Input label="Customer *" list="invoice-customer-options" value={inv.customer_name || ""} onChange={(e) => setCustomerName(e.target.value)} data-testid="invoice-customer-select" />
@@ -1526,7 +1616,24 @@ export default function InvoiceEditor({ express = false }) {
                 <Input label={isQuotation ? "Delivery Destination (Optional)" : "Delivery Destination"} value={inv.destination || ""} onChange={(e) => setInv({ ...inv, destination: e.target.value })} data-testid="invoice-destination-input" /></div></Card>
               <Card className="p-5"><div className="flex items-center justify-between mb-4"><h3 className="font-bold text-slate-800 font-display">2. {isQuotation ? "Quotation" : "Invoice"} Details</h3><span className="font-mono text-sm font-bold text-primary">{inv.number || nextNum || "DRAFT"}</span></div>
                 <div className="space-y-4">
-                  <div className="grid grid-cols-2 gap-3"><Input label="Invoice Date" type="date" value={inv.date} onChange={(e) => setInv({ ...inv, date: e.target.value })} /><Input label="Due Date" type="date" value={inv.due_date} onChange={(e) => setInv({ ...inv, due_date: e.target.value })} /></div>
+                  <div className={`grid ${isQuotation ? "grid-cols-1" : "grid-cols-2"} gap-3`}>
+                    <Input
+                      label={isQuotation ? "Quotation Date" : "Invoice Date"}
+                      type="date"
+                      value={inv.date}
+                      onChange={(event) => {
+                        const date = event.target.value;
+                        setInv((current) => ({
+                          ...current,
+                          date,
+                          ...(isQuotation && (!current.due_date || current.due_date < date)
+                            ? { due_date: quotationValidUntil(date) }
+                            : {}),
+                        }));
+                      }}
+                    />
+                    {!isQuotation && <Input label="Due Date" type="date" value={inv.due_date} onChange={(e) => setInv({ ...inv, due_date: e.target.value })} />}
+                  </div>
                   <div className={`grid ${priceZonesEnabled ? "grid-cols-2" : "grid-cols-1"} gap-3`}>{priceZonesEnabled && <div>
                     <Select label="Price Zone" value={inv.zone} onChange={(e) => changeZone(Number(e.target.value))} data-testid="invoice-zone-select">
                       <option value={1}>Zone 1</option><option value={2}>Zone 2</option>
@@ -1537,6 +1644,14 @@ export default function InvoiceEditor({ express = false }) {
                   </Select></div>
                   {!id ? <>
                     <Input label="Made By *" value={inv.made_by || ""} onChange={(event) => setInv({ ...inv, made_by: event.target.value })} readOnly={user?.is_worker} required data-testid="invoice-made-by" />
+                    {isQuotation && <Input
+                      label="Valid Until"
+                      type="date"
+                      value={inv.due_date || ""}
+                      min={inv.date}
+                      onChange={(event) => setInv({ ...inv, due_date: event.target.value })}
+                      data-testid="quotation-valid-until"
+                    />}
                     {!isQuotation && <Select label="Assigned Driver" value={inv.assigned_driver_id || ""} onChange={(event) => {
                       const driver = drivers.find((item) => item.id === event.target.value);
                       setInv({ ...inv, assigned_driver_id: event.target.value, assigned_driver_name: driver?.name || "" });
@@ -1545,6 +1660,14 @@ export default function InvoiceEditor({ express = false }) {
                     </Select>}
                   </> : <>
                     <Input label="Made By" value={inv.made_by || ""} readOnly data-testid="invoice-made-by" />
+                    {isQuotation && <Input
+                      label="Valid Until"
+                      type="date"
+                      value={inv.due_date || ""}
+                      min={inv.date}
+                      onChange={(event) => setInv({ ...inv, due_date: event.target.value })}
+                      data-testid="quotation-valid-until"
+                    />}
                     {!isQuotation && <Select label="Assigned Driver" value={inv.assigned_driver_id || ""} onChange={(event) => {
                       const driver = drivers.find((item) => item.id === event.target.value);
                       setInv({ ...inv, assigned_driver_id: event.target.value, assigned_driver_name: driver?.name || "" });
@@ -1759,7 +1882,9 @@ export default function InvoiceEditor({ express = false }) {
               <button onClick={downloadPDF} disabled={busy || pdfBusy} className="rounded-md py-2 text-sm font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-50" data-testid="tab-pdf">{busy ? "Issuing..." : pdfBusy ? "Generating PDF..." : "Download PDF"}</button>
             </div>
             <Card className="p-3 overflow-hidden"><FitPreview>
-              <InvoiceDocument inv={inv} totals={totals} settings={settings} customer={custObj} previousInvoices={previousInvoices} customerBalanceBeforeInvoice={customerBalanceBeforeInvoice} showCustomerBalance={showCustomerBalance} documentType={isQuotation ? "quotation" : "invoice"} />
+              {isQuotation
+                ? <QuotationDocument inv={inv} totals={totals} settings={settings} customer={custObj} profileName={companyProfileName(user?.company_id)} />
+                : <InvoiceDocument inv={inv} totals={totals} settings={settings} customer={custObj} previousInvoices={previousInvoices} customerBalanceBeforeInvoice={customerBalanceBeforeInvoice} showCustomerBalance={showCustomerBalance} documentType="invoice" />}
             </FitPreview></Card>
           </div>
           {loadingPreviousInvoices && !id && inv.customer_id && <p className="no-print text-xs text-slate-500" role="status">Loading previous invoice balances...</p>}
@@ -1777,7 +1902,11 @@ export default function InvoiceEditor({ express = false }) {
               ))}
             </ul>
           </div>}
-          <div style={{ position: "fixed", left: -10000, top: 0 }} aria-hidden="true"><InvoiceDocument ref={docRef} inv={inv} totals={totals} settings={settings} customer={custObj} previousInvoices={previousInvoices} customerBalanceBeforeInvoice={customerBalanceBeforeInvoice} showCustomerBalance={showCustomerBalance} documentType={isQuotation ? "quotation" : "invoice"} /></div>
+          <div style={{ position: "fixed", left: -10000, top: 0 }} aria-hidden="true">
+            {isQuotation
+              ? <QuotationDocument ref={docRef} inv={inv} totals={totals} settings={settings} customer={custObj} profileName={companyProfileName(user?.company_id)} />
+              : <InvoiceDocument ref={docRef} inv={inv} totals={totals} settings={settings} customer={custObj} previousInvoices={previousInvoices} customerBalanceBeforeInvoice={customerBalanceBeforeInvoice} showCustomerBalance={showCustomerBalance} documentType="invoice" />}
+          </div>
           <div style={{ position: "fixed", left: -10000, top: 0 }} aria-hidden="true">
             <DeliveryNote ref={deliveryNoteRef} order={invoiceDeliveryNote} settings={settings} />
           </div>
@@ -1948,6 +2077,13 @@ export default function InvoiceEditor({ express = false }) {
           </>}
         </div>}
       </Modal>
+      <ExpiredQuotationModal
+        open={expiredQuotationPromptOpen}
+        validUntil={inv.due_date || quotationValidUntil(inv.date)}
+        onProceed={proceedWithExpiredQuotationPdf}
+        onChangeDate={changeExpiredQuotationValidity}
+        onClose={returnToQuotations}
+      />
     </div>
   );
 }

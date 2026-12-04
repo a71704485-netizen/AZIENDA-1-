@@ -6,6 +6,18 @@ from fastapi import HTTPException
 import server
 
 
+def test_invoice_list_document_type_filter_excludes_quotations_by_default():
+    assert server.invoice_document_type_query("invoice") == {
+        "document_type": {"$ne": "quotation"},
+    }
+
+
+def test_invoice_list_document_type_filter_can_show_only_quotations():
+    assert server.invoice_document_type_query("quotation") == {
+        "document_type": "quotation",
+    }
+
+
 def test_quotation_is_saved_as_draft_without_invoice_side_effects(monkeypatch):
     stored = []
     linked_orders = []

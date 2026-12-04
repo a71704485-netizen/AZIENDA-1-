@@ -5944,6 +5944,12 @@ def invoice_list_query(express=False, include_archived=False):
     return query
 
 
+def invoice_document_type_query(document_type):
+    if document_type == "quotation":
+        return {"document_type": "quotation"}
+    return {"document_type": {"$ne": "quotation"}}
+
+
 def invoice_status_list_query(status):
     if status in ("draft", "void"):
         return {"status": status}
@@ -6037,6 +6043,7 @@ async def customer_balance_before_invoice(customer_id, exclude_id=None):
 async def get_invoices(
     include_archived: bool = False,
     express: bool = False,
+    document_type: Literal["invoice", "quotation"] = "invoice",
     page: Optional[int] = Query(None, ge=1),
     page_size: int = Query(50, ge=1, le=50),
     q: str = Query("", max_length=100),
@@ -6048,8 +6055,12 @@ async def get_invoices(
     if include_archived:
         require_profile_owner(user)
     query = invoice_list_query(express, include_archived)
+    document_type_query = invoice_document_type_query(document_type)
     if page is not None:
-        clauses = [{"archived": True} if include_archived else query]
+        clauses = [
+            {"archived": True} if include_archived else query,
+            document_type_query,
+        ]
         if status != "all":
             clauses.append(invoice_status_list_query(status))
         if zone is not None:
@@ -6083,7 +6094,11 @@ async def get_invoices(
         )
         invs = page_result["items"]
     else:
-        invs = await listall("invoices", query, ("created_at", -1))
+        invs = await listall(
+            "invoices",
+            {"$and": [query, document_type_query]},
+            ("created_at", -1),
+        )
     invoice_ids = [invoice["id"] for invoice in invs]
     shared_links = await db.invoice_share_links.find(
         {"invoice_id": {"$in": invoice_ids}}, {"_id": 0, "invoice_id": 1},
