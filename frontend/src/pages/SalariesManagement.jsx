@@ -486,7 +486,7 @@ export default function SalariesManagement() {
           ? api.getUncached("/salaries/weekly-plan", {
             period_start: period.start,
             period_end: period.end,
-          }).catch(() => null)
+          })
           : Promise.resolve(null),
       ]);
       setReport(nextReport);
@@ -568,7 +568,7 @@ export default function SalariesManagement() {
         ? api.getUncached("/salaries/weekly-plan", {
           period_start: period.start,
           period_end: period.end,
-        }).catch(() => null)
+          })
         : Promise.resolve(null),
     ]).then(([nextReport, nextPayments, nextWeeklyPlan]) => {
       if (!active) return;
@@ -629,15 +629,52 @@ export default function SalariesManagement() {
     return () => { active = false; };
   }, [view, historyLoaded, historyCompanyId, user?.company_id]);
 
+  const weeklyPaymentsByEmployee = useMemo(() => {
+    if (!isSuperIqFoam || periodType !== "weekly") return {};
+    return Object.fromEntries(weeklyPlanEmployees(weeklyPlan)
+      .filter((employee) => employee.payment_status === "Paid")
+      .map((employee) => {
+        const paymentHistory = employee.payment_history || [];
+        const paymentDates = [...new Set(paymentHistory
+          .map((payment) => payment.payment_date)
+          .filter(Boolean))].sort();
+        return [employee.employee_id, {
+          employee_id: employee.employee_id,
+          period_type: "weekly",
+          payroll_key: weeklyPlan.payroll_key,
+          period_start: weeklyPlan.period_start,
+          period_end: weeklyPlan.period_end,
+          payment_date: paymentDates.join(", "),
+          gross_amount: employee.gross_salary,
+          deduction_amount: employee.balance_cut,
+          net_amount: Number(employee.paid_cents || 0) / 100,
+          status: "paid",
+          calculation_snapshot: {
+            pay_frequency: employee.pay_frequency,
+            weekly_salary: employee.weekly_salary,
+            overtime_hours: employee.overtime_hours,
+            overtime_rate: employee.overtime_rate,
+            gross_salary: employee.gross_salary,
+            cut: employee.balance_cut,
+            net_salary: employee.net_salary,
+            balance: employee.balance,
+            balance_before_period: employee.balance_before_period,
+            balance_after_period: employee.balance_after_period,
+            period_opening_balance: employee.balance_before_period,
+            period_remaining_balance: employee.balance_after_period,
+          },
+        }];
+      }));
+  }, [weeklyPlan, isSuperIqFoam, periodType]);
   const paymentByEmployee = useMemo(() => Object.fromEntries(
     (report?.employees || []).map((employee) => {
       const expectedType = periodType === "monthly" || monthlyEmployee(employee) ? "monthly" : "weekly";
       const payment = (payments || []).find((item) =>
         item.employee_id === employee.employee_id && item.period_type === expectedType,
-      ) || null;
-      return [employee.employee_id, payment];
+      ) || (expectedType === "weekly" ? weeklyPaymentsByEmployee[employee.employee_id] : null);
+      return [employee.employee_id, payment || null];
     }),
-  ), [payments, report, periodType]);
+  ), [payments, report, periodType, weeklyPaymentsByEmployee]);
   const rows = useMemo(() => (report?.employees || []).map((employee) => {
     const payment = paymentByEmployee[employee.employee_id] || null;
     const monthly = payment ? payment.period_type === "monthly" : monthlyEmployee(employee);
@@ -1221,7 +1258,16 @@ export default function SalariesManagement() {
         <div className="flex flex-wrap items-center gap-2">
           <Btn variant={view === "payroll" ? "primary" : "outline"} className="rounded-xl" onClick={() => setView("payroll")} data-testid="salary-view-payroll"><Wallet size={15} /> Payroll</Btn>
           <Btn variant={view === "history" ? "primary" : "outline"} className="rounded-xl" onClick={() => setView("history")} data-testid="salary-view-history"><History size={15} /> Payment history</Btn>
-          {view === "payroll" && <Btn variant="outline" className="rounded-xl" disabled={loading || !report} onClick={reload} data-testid="salary-refresh"><History size={15} /> Recalculate</Btn>}
+          {view === "payroll" && <Btn
+            variant="outline"
+            className="rounded-xl"
+            disabled={loading || !report}
+            onClick={async () => {
+              const refreshed = await reload();
+              if (refreshed) toast.success("Salary status updated from saved payments.");
+            }}
+            data-testid="salary-refresh"
+          ><History size={15} /> Update salary</Btn>}
           {view === "payroll" && <Btn className="rounded-xl bg-slate-950 text-white hover:bg-slate-800" disabled={loading || !report || !reportRows.length} onClick={downloadReport} data-testid="salary-download-report"><Download size={15} /> Download report</Btn>}
         </div>
       </div>
@@ -1430,16 +1476,21 @@ export default function SalariesManagement() {
                             type="button"
                             onClick={() => {
                               if (isSuperIqFoam) {
-                                const dueCents = cents(employee.net_salary) * 1;
+                                const weeklyEmployee = weeklyPlanEmployees(weeklyPlan)
+                                  .find((item) => item.employee_id === employee.employee_id);
+                                const dueCents = Number(weeklyEmployee?.due_cents ?? cents(employee.net_salary));
+                                const remainingCents = Number(weeklyEmployee?.remaining_cents ?? dueCents);
                                 setWeeklyPaymentModal({
                                   employee: {
                                     employee_id: employee.employee_id,
                                     employee_name: employee.name,
                                     due_cents: dueCents,
-                                    remaining_cents: dueCents,
+                                    remaining_cents: remainingCents,
                                   },
-                                  paymentDate: period.start ? addDays(period.start, 5) : today(),
-                                  amount: String(dueCents / 100),
+                                  paymentDate: period.start
+                                    ? addDays(period.start, weeklyEmployee?.payment_group === "friday" ? 4 : 5)
+                                    : today(),
+                                  amount: String(remainingCents / 100),
                                   notes: "",
                                 });
                               } else {

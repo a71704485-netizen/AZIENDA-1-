@@ -117,3 +117,49 @@ def test_payment_date_must_be_a_real_calendar_date():
             period_end="2026-11-30",
             payment_date="2026-02-30",
         )
+
+
+def test_weekly_payment_accepts_actual_friday_payment_date():
+    period = server.superiqfoam_weekly_salary_period("2026-11-30", "2026-12-05")
+
+    server.validate_weekly_salary_payment_date("2026-12-04", period)
+
+
+def test_weekly_payment_rejects_dates_outside_friday_and_saturday():
+    period = server.superiqfoam_weekly_salary_period("2026-11-30", "2026-12-05")
+
+    with pytest.raises(server.HTTPException) as error:
+        server.validate_weekly_salary_payment_date("2026-12-03", period)
+
+    assert error.value.status_code == 400
+
+
+def test_weekly_payment_summary_counts_paid_amount_by_actual_date():
+    amount_cents = 83333
+    summary = server.weekly_salary_payment_summary(
+        employees=[{
+            "employee_id": "employee-1",
+            "name": "Employee",
+            "pay_frequency": "weekly_fixed",
+            "gross_salary": amount_cents / 100,
+            "net_salary": amount_cents / 100,
+        }],
+        friday_employee_ids=[],
+        payment_accounts=[{
+            "employee_id": "employee-1",
+            "payment_group": "saturday",
+            "due_amount_cents": amount_cents,
+            "paid_amount_cents": amount_cents,
+            "payments": [{
+                "amount_cents": amount_cents,
+                "payment_date": "2026-12-04",
+            }],
+        }],
+        legacy_payments=[],
+        period_start="2026-11-30",
+        period_end="2026-12-05",
+    )
+
+    assert summary["saturday"]["employees"][0]["payment_status"] == "Paid"
+    assert summary["friday"]["actually_paid_cents"] == amount_cents
+    assert summary["saturday"]["actually_paid_cents"] == 0

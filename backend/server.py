@@ -11610,6 +11610,11 @@ def superiqfoam_weekly_salary_period(period_start, period_end):
     }
 
 
+def validate_weekly_salary_payment_date(payment_date, period):
+    if payment_date not in (period["friday_date"], period["saturday_date"]):
+        raise HTTPException(400, "Weekly salary payments can only be recorded on Friday or Saturday")
+
+
 def salary_amount_to_cents(value):
     return int((D(value or 0) * D(100)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
@@ -11709,9 +11714,9 @@ def weekly_salary_payment_summary(
     def summarize_group(group):
         group_rows = [row for row in rows if row["payment_group"] == group]
         due_cents = sum(row["due_cents"] for row in group_rows)
-        paid_cents = sum(
+        actually_paid_cents = sum(
             int(payment.get("amount_cents") or 0)
-            for row in group_rows
+            for row in rows
             for payment in row["payment_history"]
             if payment.get("payment_date") == period[f"{group}_date"]
         )
@@ -11719,7 +11724,7 @@ def weekly_salary_payment_summary(
             "employee_count": len(group_rows),
             "due_cents": due_cents,
             "cash_required_cents": sum(row["remaining_cents"] for row in group_rows),
-            "actually_paid_cents": paid_cents,
+            "actually_paid_cents": actually_paid_cents,
             "employees": group_rows,
         }
 
@@ -11900,14 +11905,12 @@ async def record_weekly_salary_payment(
 ):
     require_superiqfoam_weekly_salary_access(user)
     period = superiqfoam_weekly_salary_period(body.period_start, body.period_end)
+    validate_weekly_salary_payment_date(body.payment_date, period)
     plan = await db.salary_weekly_payment_plans.find_one(
         {"id": period["payroll_key"]}, {"_id": 0, "friday_employee_ids": 1},
     ) or {}
     friday_ids = set(plan.get("friday_employee_ids", []))
     payment_group = "friday" if body.employee_id in friday_ids else "saturday"
-    expected_date = period[f"{payment_group}_date"]
-    if body.payment_date != expected_date:
-        raise HTTPException(400, f"This employee is scheduled for {payment_group.title()} payment on {expected_date}")
     report = await salary_report(body.period_start, body.period_end, include_monthly_salaries=True)
     employee = next(
         (item for item in report["employees"] if item["employee_id"] == body.employee_id),

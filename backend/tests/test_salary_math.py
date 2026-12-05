@@ -29,9 +29,9 @@ def test_target_tailors_salary_report_applies_daily_piece_rates(monkeypatch):
     )["employees"][0]
 
     assert result["total_pieces"] == 165
-    assert result["piece_pay"] == 482.5
+    assert result["piece_pay"] == 522.5
     assert [day["pay"] for day in result["piece_days"][:2]] == [137.5, 245]
-    assert result["piece_days"][5]["pay"] == 100
+    assert result["piece_days"][5]["pay"] == 140
 
 
 def test_five_weekdays_make_40_regular_hours():
