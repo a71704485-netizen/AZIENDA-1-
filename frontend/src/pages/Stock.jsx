@@ -7,7 +7,7 @@ import { fmtDateTime, fmtMoney } from "@/lib/format";
 import { companyProfileName, usesPriceZones, usesUnifiedPriceList } from "@/lib/company";
 import { useAuth } from "@/context/AuthContext";
 import { Card, Btn, Input, Select, Badge, Modal, PageHeader, Empty } from "@/components/common";
-import { Boxes, Plus, ArrowUpDown, History, Undo2, Trash2, Search, X, ChevronDown, ChevronUp, Download } from "lucide-react";
+import { Boxes, Plus, ArrowUpDown, History, Undo2, Trash2, Search, X, ChevronDown, ChevronUp, Download, Pencil } from "lucide-react";
 import { listViewState, loadListRequest } from "@/lib/listRequest.mjs";
 import { PRODUCT_RANGE_SECTIONS, REPORT_PRODUCT_NAMES, normalizeReportValue } from "@/lib/stockRangeReport.mjs";
 import { drawStockRangeReportPdf } from "@/lib/stockRangeReportPdf.mjs";
@@ -31,6 +31,7 @@ const STOCK_CATEGORY = {
 export default function Stock() {
   const { user } = useAuth();
   const canViewStockCosts = user?.is_owner || user?.is_company_owner || user?.role === "owner";
+  const canEditSellingPrices = user?.is_primary_owner && user?.is_owner && !user?.is_worker;
   const isSuperIqFoam = user?.company_id === "superiqfoam";
   const isImraanPlastics = user?.company_id === "imraan-plastics";
   const reduceMotion = useReducedMotion();
@@ -39,6 +40,7 @@ export default function Stock() {
   const [list, setList] = useState(null);
   const [prices, setPrices] = useState([]);
   const [costDrafts, setCostDrafts] = useState({});
+  const [priceModal, setPriceModal] = useState(null);
   const [category, setCategory] = useState("");
   const [stockSearch, setStockSearch] = useState("");
   const [showStockSearch, setShowStockSearch] = useState(false);
@@ -442,6 +444,61 @@ export default function Stock() {
   const getSellingPrice = (stock, zone) => {
     const price = findSellingPrice(stock, zone);
     return price?.price != null && price.confirmed ? fmtMoney(price.price) : "Not set";
+  };
+  const renderSellingPrice = (stock, zone) => {
+    const label = getSellingPrice(stock, zone);
+    if (!canEditSellingPrices || !findSellingPrice(stock, zone)) return label;
+    return (
+      <button
+        type="button"
+        onClick={() => openSellingPriceEditor(stock, zone)}
+        className="inline-flex items-center gap-1.5 hover:text-primary"
+        aria-label={`Edit ${zone === 1 ? "zone 1 " : zone === 2 ? "zone 2 " : ""}selling price for ${stock.product} ${stock.size}`}
+        title="Edit selling price"
+        data-testid={`edit-stock-price-${stock.id}-zone-${zone}`}
+      >
+        {label} <Pencil size={13} />
+      </button>
+    );
+  };
+  const openSellingPriceEditor = (stock, zone) => {
+    const price = findSellingPrice(stock, zone);
+    if (!price) return toast.error("No active selling price is configured for this item.");
+    setPriceModal({
+      id: price.id,
+      product: stock.product,
+      size: stock.size,
+      zone,
+      category: price.category,
+      price: price.price == null ? "" : String(price.price),
+    });
+  };
+  const saveSellingPrice = async () => {
+    if (!priceModal) return;
+    const value = String(priceModal.price).trim();
+    const price = Number(value);
+    if (!value || !Number.isFinite(price) || price < 0) {
+      return toast.error("Enter a valid selling price of zero or more.");
+    }
+    if (busy) return;
+    setBusy(true);
+    try {
+      const updated = await api.put(`/prices/${priceModal.id}`, {
+        zone: priceModal.zone,
+        category: priceModal.category,
+        size: priceModal.size,
+        price,
+        active: true,
+        confirmed: true,
+      });
+      setPrices((current) => current.map((item) => item.id === updated.id ? updated : item));
+      setPriceModal(null);
+      toast.success("Selling price updated");
+    } catch (error) {
+      toast.error(apiError(error));
+    } finally {
+      setBusy(false);
+    }
   };
   const getStockValue = (stock, zone) => {
     const price = findSellingPrice(stock, zone);
@@ -977,8 +1034,8 @@ export default function Stock() {
                     </div>
                   </td>}
                   {unifiedPriceList || !priceZonesEnabled
-                    ? <><td className="px-4 text-right font-mono">{getSellingPrice(s, 1)}</td>{canViewStockCosts && <td className="px-4 text-right font-mono" data-testid={`stock-value-${s.id}`}>{getStockValue(s, 1)}</td>}</>
-                    : <><td className="px-4 text-right font-mono">{getSellingPrice(s, 1)}</td>{canViewStockCosts && <td className="px-4 text-right font-mono" data-testid={`stock-value-zone-1-${s.id}`}>{getStockValue(s, 1)}</td>}<td className="px-4 text-right font-mono">{getSellingPrice(s, 2)}</td>{canViewStockCosts && <td className="px-4 text-right font-mono" data-testid={`stock-value-zone-2-${s.id}`}>{getStockValue(s, 2)}</td>}</>}
+                    ? <><td className="px-4 text-right font-mono">{renderSellingPrice(s, 1)}</td>{canViewStockCosts && <td className="px-4 text-right font-mono" data-testid={`stock-value-${s.id}`}>{getStockValue(s, 1)}</td>}</>
+                    : <><td className="px-4 text-right font-mono">{renderSellingPrice(s, 1)}</td>{canViewStockCosts && <td className="px-4 text-right font-mono" data-testid={`stock-value-zone-1-${s.id}`}>{getStockValue(s, 1)}</td>}<td className="px-4 text-right font-mono">{renderSellingPrice(s, 2)}</td>{canViewStockCosts && <td className="px-4 text-right font-mono" data-testid={`stock-value-zone-2-${s.id}`}>{getStockValue(s, 2)}</td>}</>}
                   <td className="sticky right-0 z-10 bg-white px-4 text-right whitespace-nowrap">
                     {!user?.is_stock_only_worker && <button type="button" onClick={() => deleteStock(s)} disabled={busy} title="Permanently delete stock and movements" aria-label={`Permanently delete ${s.product} ${s.size}`} className="ml-2 rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-50" data-testid={`delete-stock-${s.id}`}><Trash2 size={15} /></button>}
                   </td>
@@ -1027,6 +1084,33 @@ export default function Stock() {
           </div>
           {priceZonesEnabled && <Select label="Price zone" value={addModal.zone} onChange={(e) => setAddModal({ ...addModal, zone: Number(e.target.value) })}><option value={1}>Zone 1</option><option value={2}>Zone 2</option></Select>}
           <div className="flex justify-end gap-2"><Btn variant="outline" onClick={() => setAddModal(null)}>Cancel</Btn><Btn variant="outline" disabled={busy} onClick={saveStock} data-testid="save-stock-btn">Add</Btn></div>
+        </div>}
+      </Modal>
+
+      <Modal
+        open={!!priceModal}
+        onClose={() => !busy && setPriceModal(null)}
+        title={`Edit Selling Price — ${priceModal?.product || ""} ${priceModal?.size || ""}`}
+      >
+        {priceModal && <div className="space-y-4">
+          <p className="text-sm text-slate-500">
+            {priceZonesEnabled ? `Price Zone ${priceModal.zone}` : "Selling price"} · {priceModal.category}
+          </p>
+          <Input
+            label="Selling Price (R)"
+            type="number"
+            min="0"
+            step="0.01"
+            value={priceModal.price}
+            onChange={(event) => setPriceModal((current) => ({ ...current, price: event.target.value }))}
+            data-testid="stock-price-edit-input"
+          />
+          <div className="flex justify-end gap-2">
+            <Btn variant="outline" onClick={() => setPriceModal(null)} disabled={busy}>Cancel</Btn>
+            <Btn onClick={saveSellingPrice} disabled={busy} data-testid="save-stock-price-btn">
+              {busy ? "Saving..." : "Save price"}
+            </Btn>
+          </div>
         </div>}
       </Modal>
 

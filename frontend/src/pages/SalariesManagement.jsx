@@ -102,15 +102,19 @@ const excelAttendanceValues = (employee, period) => Array.from({ length: 6 }, (_
 });
 const salaryDepartment = (employee) => employee?.is_general_worker ? "General Worker" : employeeDepartment(employee);
 const periodKey = (type, start) => type === "monthly" ? "monthly:" + start.slice(0, 7) : "weekly:" + start;
+const paymentBalanceRemaining = (payment) =>
+  payment?.calculation_snapshot?.period_remaining_balance
+  ?? payment?.calculation_snapshot?.balance_after_period
+  ?? null;
 
-const fetchPeriodPayments = async (period, periodType) => {
+const fetchPeriodPayments = async (period, periodType, selectedMonth) => {
   const periods = [{
     period_type: periodType,
     period_start: period.start,
     period_end: period.end,
   }];
   if (periodType === "weekly") {
-    const month = monthRange(period.start.slice(0, 7));
+    const month = monthRange(selectedMonth || period.start.slice(0, 7));
     if (month) periods.push({
       period_type: "monthly",
       period_start: month.start,
@@ -165,6 +169,7 @@ function PayrollEmployeeCard({
 }) {
   const { employee, payment, monthly, included, grossCents, cutCents, netCents } = row;
   const showPieces = isPieceworkTailor(employee);
+  const paidBalanceRemaining = paymentBalanceRemaining(payment);
   const initials = String(employee.name || "?")
     .trim()
     .split(/\s+/)
@@ -354,7 +359,12 @@ function PayrollEmployeeCard({
           {payment ? <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900">
             <p className="font-semibold"><BadgeCheck size={16} className="mr-1 inline" /> Payment recorded</p>
             <p className="mt-2">Paid on {payment.payment_date}</p>
-            <p className="mt-1 font-mono text-lg font-semibold">{fmtMoney(payment.net_amount)}</p>
+            <p className="mt-1 text-xs">Amount paid (net)</p>
+            <p className="font-mono text-lg font-semibold">{fmtMoney(payment.net_amount)}</p>
+            <div className="mt-3 grid grid-cols-2 gap-2 border-t border-emerald-200 pt-3 text-xs">
+              <div><p>Balance cut</p><p className="mt-1 font-mono font-semibold">{fmtMoney(payment.deduction_amount)}</p></div>
+              <div><p>Balance remaining</p><p className="mt-1 font-mono font-semibold">{paidBalanceRemaining == null ? "Not recorded" : fmtMoney(paidBalanceRemaining)}</p></div>
+            </div>
             <p className="mt-1 text-xs">This is the amount actually recorded as paid. Attendance and balance cuts recalculate the current take-home salary above, but do not change this payment record.</p>
             <p className="mt-1 text-xs">This record is locked and cannot be paid twice.</p>
           </div> : monthly && periodType !== "monthly"
@@ -471,7 +481,7 @@ export default function SalariesManagement() {
       };
       const [nextReport, nextPayments, nextWeeklyPlan] = await Promise.all([
         api.getUncached("/salaries", params),
-        fetchPeriodPayments(period, periodType).catch(() => []),
+        fetchPeriodPayments(period, periodType, monthValue),
         isSuperIqFoam && periodType === "weekly"
           ? api.getUncached("/salaries/weekly-plan", {
             period_start: period.start,
@@ -553,7 +563,7 @@ export default function SalariesManagement() {
     };
     Promise.all([
       api.getUncached("/salaries", params),
-      fetchPeriodPayments(period, periodType).catch(() => []),
+      fetchPeriodPayments(period, periodType, monthValue),
       isSuperIqFoam && periodType === "weekly"
         ? api.getUncached("/salaries/weekly-plan", {
           period_start: period.start,
@@ -600,7 +610,7 @@ export default function SalariesManagement() {
       if (active) setLoading(false);
     });
     return () => { active = false; };
-  }, [period?.start, period?.end, periodType, user?.company_id, isSuperIqFoam]);
+  }, [period?.start, period?.end, periodType, monthValue, user?.company_id, isSuperIqFoam]);
 
   useEffect(() => {
     if (view !== "history" || (historyLoaded && historyCompanyId === user?.company_id)) return;
@@ -992,13 +1002,20 @@ export default function SalariesManagement() {
       const paymentPeriod = row.monthly
         ? monthRange(monthValue)
         : period;
-      await api.post("/salaries/payments", {
+      const recordedPayment = await api.post("/salaries/payments", {
         employee_id: employee.employee_id,
         period_type: row.monthly ? "monthly" : "weekly",
         period_start: paymentPeriod.start,
         period_end: paymentPeriod.end,
         payment_date: paymentDate,
       });
+      setPayments((current) => [
+        ...(current || []).filter((payment) =>
+          !(payment.employee_id === recordedPayment.employee_id
+            && payment.payroll_key === recordedPayment.payroll_key),
+        ),
+        recordedPayment,
+      ]);
       toast.success("Payment recorded for " + employee.name);
       setHistoryLoaded(false);
       const refreshed = await reload({ showLoading: false, resetExpanded: false });
@@ -1833,10 +1850,11 @@ export default function SalariesManagement() {
                 </div>
                 <Badge cls="border-emerald-200 bg-emerald-50 text-emerald-800">Paid</Badge>
               </div>
-              <div className="mt-4 grid grid-cols-3 gap-2 border-t border-slate-100 pt-3 text-xs">
+              <div className="mt-4 grid grid-cols-2 gap-2 border-t border-slate-100 pt-3 text-xs sm:grid-cols-4">
                 <div><p className="text-slate-500">Gross</p><p className="mt-1 font-mono font-semibold">{fmtMoney(payment.gross_amount)}</p></div>
-                <div><p className="text-slate-500">Deduction</p><p className="mt-1 font-mono font-semibold">{fmtMoney(payment.deduction_amount)}</p></div>
+                <div><p className="text-slate-500">Balance cut</p><p className="mt-1 font-mono font-semibold">{fmtMoney(payment.deduction_amount)}</p></div>
                 <div><p className="text-slate-500">Net paid</p><p className="mt-1 font-mono font-semibold">{fmtMoney(payment.net_amount)}</p></div>
+                <div><p className="text-slate-500">Balance remaining</p><p className="mt-1 font-mono font-semibold">{paymentBalanceRemaining(payment) == null ? "Not recorded" : fmtMoney(paymentBalanceRemaining(payment))}</p></div>
               </div>
               <p className="mt-3 text-[11px] text-slate-500">Paid {payment.payment_date}</p>
             </article>)}
