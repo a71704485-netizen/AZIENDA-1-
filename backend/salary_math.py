@@ -91,6 +91,40 @@ def calculate_salary_rule(weekly_salary, worked_hours, overtime_amount=0, diviso
     }
 
 
+def calculate_salary_by_attendance_days(weekly_salary, attendance_fractions):
+    weekly_salary = Decimal(str(weekly_salary or 0))
+    attendance_fractions = [
+        Decimal(str(fraction or 0))
+        for fraction in attendance_fractions
+    ]
+    regular_pay = (
+        weekly_salary
+        * sum(attendance_fractions, Decimal("0"))
+        / Decimal(STANDARD_PAID_DAYS_PER_WEEK)
+    ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    day_pays = [
+        (
+            weekly_salary
+            * fraction
+            / Decimal(STANDARD_PAID_DAYS_PER_WEEK)
+        ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        for fraction in attendance_fractions
+    ]
+    remainder = regular_pay - sum(day_pays, Decimal("0"))
+    if remainder:
+        last_attended_day = next(
+            (index for index in range(len(attendance_fractions) - 1, -1, -1)
+             if attendance_fractions[index] > 0),
+            None,
+        )
+        if last_attended_day is not None:
+            day_pays[last_attended_day] += remainder
+    return {
+        "regular_pay": float(regular_pay),
+        "day_pays": [float(day_pay) for day_pay in day_pays],
+    }
+
+
 def calculate_piecework_formula(quantities, formula, overtime_amount=0):
     quantities = [int(quantity or 0) for quantity in quantities]
     profile_index = max(0, min(13, ord(str(formula or "A").upper()) - ord("A")))

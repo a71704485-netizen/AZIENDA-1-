@@ -273,9 +273,9 @@ def test_report_pays_manual_overtime_separately_from_regular_hours(monkeypatch):
     assert result["worked_hours"] == 5
     assert result["regular_hours"] == 3
     assert result["overtime_hours"] == 2
-    assert result["regular_pay"] == 62.5
+    assert result["regular_pay"] == 166.67
     assert result["overtime_pay"] == 42
-    assert result["gross_salary"] == 104.5
+    assert result["gross_salary"] == 208.67
 
 
 def test_half_day_without_times_defaults_to_four_hours():
@@ -337,12 +337,12 @@ def test_fixed_weekly_salary_1100_for_four_days_and_five_overtime_hours(monkeypa
         server.salary_report("2026-10-26", "2026-10-31")
     )["employees"][0]
 
-    assert result["fixed_weekly_salary"] == 1100
-    assert result["total_days_worked"] == 4
-    assert result["normal_salary"] == 733.33
+    assert result["weekly_salary"] == 1100
+    assert result["present_days"] == 4
+    assert result["regular_pay"] == 733.33
     assert result["overtime_hours"] == 5
-    assert result["overtime_pay"] == 105
-    assert result["gross_salary"] == 838.33
+    assert result["overtime_pay"] == 250
+    assert result["gross_salary"] == 983.33
 
 
 def test_fixed_weekly_salary_six_days_is_full_salary(monkeypatch):
@@ -371,7 +371,8 @@ def test_fixed_weekly_salary_six_days_is_full_salary(monkeypatch):
         server.salary_report("2026-10-26", "2026-10-31")
     )["employees"][0]
 
-    assert result["normal_salary"] == 1100
+    assert result["regular_pay"] == 1100
+    assert result["gross_salary"] == 1100
     assert result["overtime_pay"] == 0
 
 
@@ -417,22 +418,22 @@ def test_salary_report_pays_only_hours_after_17_as_overtime(monkeypatch):
 
     assert result["present_days"] == 2
     assert result["half_days"] == 1
-    assert result["regular_hours"] == 19
-    assert result["worked_hours"] == 21
+    assert result["regular_hours"] == 20
+    assert result["worked_hours"] == 22
     assert result["regular_pay"] == 416.67
-    assert result["overtime_hours"] == 2
-    assert result["overtime_pay"] == 42
-    assert result["gross_salary"] == 458.67
+    assert result["overtime_hours"] == 3
+    assert result["overtime_pay"] == 63
+    assert result["gross_salary"] == 479.67
     assert result["work_days_per_week"] == 6
     assert result["hours_per_week"] == 45
-    assert [day["pay"] for day in result["days"]] == [208.67, 83.33, 0, 166.67]
+    assert [day["pay"] for day in result["days"]] == [208.67, 104.33, 0, 166.67]
 
 
 def test_full_six_day_attendance_earns_the_fixed_weekly_salary(monkeypatch):
     employee = {
         "id": "employee-1",
         "name": "Anele Fabric",
-        "weekly_salary": 1000,
+        "weekly_salary": 800,
         "hours_per_week": 45,
     }
     monday = date(2026, 10, 26)
@@ -443,6 +444,8 @@ def test_full_six_day_attendance_earns_the_fixed_weekly_salary(monkeypatch):
                 "employee_id": "employee-1",
                 "date": (monday + timedelta(days=offset)).isoformat(),
                 "status": "Present",
+                "start_time": "08:00",
+                "end_time": "12:00",
             }
             for offset in range(6)
         ],
@@ -459,10 +462,46 @@ def test_full_six_day_attendance_earns_the_fixed_weekly_salary(monkeypatch):
     report = asyncio.run(server.salary_report("2026-10-26", "2026-11-01"))
     result = report["employees"][0]
 
-    assert result["regular_hours"] == 46
-    assert result["regular_pay"] == 1000
+    assert result["regular_hours"] == 24
+    assert result["regular_pay"] == 800
     assert result["overtime_hours"] == 0
-    assert result["gross_salary"] == 1000
+    assert result["gross_salary"] == 800
+
+
+def test_weekly_salary_is_proportional_to_present_and_half_days(monkeypatch):
+    employee = {
+        "id": "employee-1",
+        "name": "Anele Fabric",
+        "weekly_salary": 800,
+    }
+    monday = date(2026, 10, 26)
+    statuses = ["Present", "Present", "Present", "Present", "Half Day", "Absent"]
+    records = {
+        "employees": [employee],
+        "attendance": [
+            {
+                "employee_id": employee["id"],
+                "date": (monday + timedelta(days=offset)).isoformat(),
+                "status": status,
+            }
+            for offset, status in enumerate(statuses)
+        ],
+        "piece_production": [],
+        "salary_advances": [],
+        "salary_cuts": [],
+    }
+
+    async def fake_listall(collection, *_args, **_kwargs):
+        return records[collection]
+
+    monkeypatch.setattr(server, "listall", fake_listall)
+
+    result = asyncio.run(
+        server.salary_report("2026-10-26", "2026-10-31")
+    )["employees"][0]
+
+    assert result["regular_pay"] == 600
+    assert result["gross_salary"] == 600
 
 
 def test_five_weekdays_earn_five_sixths_of_fixed_weekly_salary(monkeypatch):

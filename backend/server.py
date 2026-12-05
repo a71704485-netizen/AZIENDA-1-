@@ -36,8 +36,8 @@ from salary_math import (
     STANDARD_PAID_DAYS_PER_WEEK,
     STANDARD_WEEKLY_HOURS,
     calculate_salary_hours,
+    calculate_salary_by_attendance_days,
     calculate_piecework_formula,
-    calculate_salary_rule,
     calculate_net_and_balance,
 )
 from grv_math import (
@@ -11234,19 +11234,36 @@ async def salary_report(start_date, end_date, *, include_monthly_salaries=False)
         overtime_hours = sum(day["overtime_hours"] for day in days)
         present_days = sum(day["status"] == "Present" for day in days)
         half_days = sum(day["status"] == "Half Day" for day in days)
-        for day in days:
-            if is_monthly_fixed:
+        salary_days_by_week = {}
+        if not is_monthly_fixed and not is_piece_paid:
+            for day in days:
+                work_date = date.fromisoformat(day["date"])
+                if work_date.weekday() >= STANDARD_PAID_DAYS_PER_WEEK:
+                    day["regular_pay"] = 0
+                    continue
+                week_start = work_date - timedelta(days=work_date.weekday())
+                attendance_fraction = {
+                    "Present": Decimal("1"),
+                    "Half Day": Decimal("0.5"),
+                }.get(day["status"], Decimal("0"))
+                salary_days_by_week.setdefault(week_start, []).append(
+                    (day, attendance_fraction)
+                )
+            for week_days in salary_days_by_week.values():
+                salary_result = calculate_salary_by_attendance_days(
+                    weekly_salary or 0,
+                    [fraction for _day, fraction in week_days],
+                )
+                for (day, _fraction), day_pay in zip(
+                    week_days, salary_result["day_pays"],
+                ):
+                    day["regular_pay"] = day_pay
+        else:
+            for day in days:
                 day["regular_pay"] = 0
                 day["overtime_pay"] = 0
-            else:
-                pay_divisor = D(employee.get("pay_divisor", 48))
-                salary_rule = calculate_salary_rule(
-                    weekly_salary or 0,
-                    day["regular_hours"],
-                    overtime_amount=0,
-                    divisor=float(pay_divisor),
-                )
-                day["regular_pay"] = r2(salary_rule["regular_pay"])
+        for day in days:
+            if not is_monthly_fixed:
                 configured_overtime_rate = employee.get("overtime_rate")
                 if configured_overtime_rate is not None:
                     day["overtime_pay"] = r2(D(day["overtime_hours"]) * D(configured_overtime_rate))
@@ -11307,12 +11324,9 @@ async def salary_report(start_date, end_date, *, include_monthly_salaries=False)
             Decimal("0"),
         ))
         regular_pay = r2(sum(
-            (
-                D(weekly_salary) * D(day["regular_hours"]) / D(employee.get("pay_divisor", 48))
-                for day in days
-            ),
+            (D(day["regular_pay"]) for day in days),
             Decimal("0"),
-        )) if not is_monthly_fixed else 0
+        )) if not is_monthly_fixed and not is_piece_paid else 0
         overtime_pay = r2(sum(
             (D(day["overtime_pay"]) for day in days),
             Decimal("0"),
@@ -11422,12 +11436,11 @@ async def salary_report(start_date, end_date, *, include_monthly_salaries=False)
         )
         standard_salary_detail = None
         if not is_piece_paid and not is_monthly_fixed:
-            standard_salary_detail = calculate_salary_rule(
-                weekly_salary or 0,
-                regular_hours,
-                overtime_amount=overtime_pay,
-                divisor=float(employee.get("pay_divisor", 48)),
-            )
+            standard_salary_detail = {
+                "regular_pay": regular_pay,
+                "overtime_pay": overtime_pay,
+                "gross_pay": r2(D(regular_pay) + D(overtime_pay)),
+            }
         result.append({
             "employee_id": employee["id"], "name": employee.get("name", ""),
             "department": employee.get("department", ""), "active": employee.get("active", True),
