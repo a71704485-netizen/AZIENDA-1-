@@ -110,6 +110,8 @@ def test_custom_hours_after_17_are_paid_at_twenty_one_rand_per_hour(monkeypatch)
     assert result["regular_hours"] == 8
     assert result["overtime_hours"] == 2
     assert result["overtime_pay"] == 42
+    assert result["regular_pay"] == 166.67
+    assert result["gross_salary"] == 208.67
 
 
 def test_custom_shift_after_17_does_not_count_post_17_hours_as_regular():
@@ -177,6 +179,19 @@ def test_long_custom_shift_ending_by_17_has_no_overtime():
     assert result[0]["overtime_hours"] == 0
 
 
+def test_shift_starting_after_17_counts_only_hours_after_its_start_as_overtime():
+    result = calculate_salary_hours([{
+        "date": "2026-10-26",
+        "status": "Present",
+        "start_time": "18:00",
+        "end_time": "20:00",
+    }])
+
+    assert result[0]["worked_hours"] == 2
+    assert result[0]["regular_hours"] == 0
+    assert result[0]["overtime_hours"] == 2
+
+
 def test_standard_weekday_shift_excludes_one_hour_lunch_break():
     result = calculate_salary_hours([{
         "date": "2026-10-26",
@@ -212,6 +227,55 @@ def test_manual_overtime_is_used_instead_of_saved_times_only_when_entered():
 
     assert result[0]["regular_hours"] == 3
     assert result[0]["overtime_hours"] == 2
+
+
+def test_manual_overtime_without_clock_times_is_separate_from_scheduled_hours():
+    result = calculate_salary_hours([{
+        "date": "2026-10-26",
+        "status": "Present",
+        "overtime_hours": 2,
+    }])
+
+    assert result[0]["regular_hours"] == 8
+    assert result[0]["overtime_hours"] == 2
+
+
+def test_report_pays_manual_overtime_separately_from_regular_hours(monkeypatch):
+    employee = {
+        "id": "employee-manual-overtime",
+        "name": "Worker",
+        "weekly_salary": 1000,
+    }
+    records = {
+        "employees": [employee],
+        "attendance": [{
+            "employee_id": employee["id"],
+            "date": "2026-10-26",
+            "status": "Present",
+            "start_time": "08:00",
+            "end_time": "13:00",
+            "overtime_hours": 2,
+        }],
+        "piece_production": [],
+        "salary_advances": [],
+        "salary_cuts": [],
+    }
+
+    async def fake_listall(collection, *_args, **_kwargs):
+        return records[collection]
+
+    monkeypatch.setattr(server, "listall", fake_listall)
+
+    result = asyncio.run(
+        server.salary_report("2026-10-26", "2026-10-31")
+    )["employees"][0]
+
+    assert result["worked_hours"] == 5
+    assert result["regular_hours"] == 3
+    assert result["overtime_hours"] == 2
+    assert result["regular_pay"] == 62.5
+    assert result["overtime_pay"] == 42
+    assert result["gross_salary"] == 104.5
 
 
 def test_half_day_without_times_defaults_to_four_hours():

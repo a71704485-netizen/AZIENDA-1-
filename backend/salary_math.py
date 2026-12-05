@@ -31,21 +31,29 @@ def calculate_salary_hours(records, half_day_hours=4):
                 if weekday < 5 and elapsed_hours > WEEKDAY_REGULAR_HOURS
                 else elapsed_hours
             )
+            start_minutes = start.hour * 60 + start.minute
             end_minutes = end.hour * 60 + end.minute
-            overtime_after_17 = max(0, (end_minutes - 17 * 60) / 60)
-            manual_overtime = 0.0
+            overtime_after_17 = max(
+                0,
+                (end_minutes - max(start_minutes, 17 * 60)) / 60,
+            )
+            manual_overtime = max(0, float(record.get("overtime_hours") or 0))
         else:
             weekday = date.fromisoformat(record["date"]).weekday()
             default_full_day = SATURDAY_REGULAR_HOURS if weekday == 5 else WEEKDAY_REGULAR_HOURS if weekday < 5 else 0
             worked_hours = default_full_day if status == "Present" else float(half_day_hours) if status == "Half Day" else 0
-            manual_overtime = 0.0
+            manual_overtime = max(0, float(record.get("overtime_hours") or 0))
             overtime_after_17 = 0.0
 
         weekday = date.fromisoformat(record["date"]).weekday()
         scheduled_hours = SATURDAY_REGULAR_HOURS if weekday == 5 else WEEKDAY_REGULAR_HOURS if weekday < 5 else 0
         worked_hours = max(0, worked_hours)
-        regular = max(0, worked_hours - overtime_after_17)
-        overtime = overtime_after_17 + manual_overtime
+        overtime = manual_overtime if manual_overtime else overtime_after_17
+        regular = (
+            max(0, worked_hours - overtime)
+            if start_time and end_time and status in ("Present", "Half Day")
+            else worked_hours
+        )
         attendance_fraction = 1 if status == "Present" else 0.5 if status == "Half Day" else 0
         if scheduled_hours:
             attendance_fraction = min(attendance_fraction, min(regular, scheduled_hours) / scheduled_hours)

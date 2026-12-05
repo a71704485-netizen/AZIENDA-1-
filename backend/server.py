@@ -11242,7 +11242,7 @@ async def salary_report(start_date, end_date, *, include_monthly_salaries=False)
                 pay_divisor = D(employee.get("pay_divisor", 48))
                 salary_rule = calculate_salary_rule(
                     weekly_salary or 0,
-                    day["worked_hours"],
+                    day["regular_hours"],
                     overtime_amount=0,
                     divisor=float(pay_divisor),
                 )
@@ -11308,7 +11308,7 @@ async def salary_report(start_date, end_date, *, include_monthly_salaries=False)
         ))
         regular_pay = r2(sum(
             (
-                D(weekly_salary) * D(day["worked_hours"]) / D(employee.get("pay_divisor", 48))
+                D(weekly_salary) * D(day["regular_hours"]) / D(employee.get("pay_divisor", 48))
                 for day in days
             ),
             Decimal("0"),
@@ -11424,7 +11424,7 @@ async def salary_report(start_date, end_date, *, include_monthly_salaries=False)
         if not is_piece_paid and not is_monthly_fixed:
             standard_salary_detail = calculate_salary_rule(
                 weekly_salary or 0,
-                worked_hours,
+                regular_hours,
                 overtime_amount=overtime_pay,
                 divisor=float(employee.get("pay_divisor", 48)),
             )
