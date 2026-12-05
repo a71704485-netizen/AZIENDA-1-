@@ -270,3 +270,102 @@ def test_balance_advance_can_be_added_after_payroll_is_paid(monkeypatch):
     ))
 
     assert inserted["amount"] == 250
+
+
+def test_balance_replacement_records_before_after_user_and_subsequent_replacements(monkeypatch):
+    employee = {"id": "employee-replace", "name": "Worker"}
+    advances = [{
+        "id": "advance-1", "employee_id": employee["id"], "date": "2026-10-01",
+        "created_at": "2026-10-01T10:00:00+00:00", "amount": 3000,
+    }]
+    cuts = [{
+        "id": "cut-1", "employee_id": employee["id"], "end_date": "2026-10-02",
+        "created_at": "2026-10-02T10:00:00+00:00", "amount": 500,
+    }]
+    modifications = []
+
+    async def find_employee(_query, _projection=None):
+        return employee
+
+    async def fake_listall(collection, *_args, **_kwargs):
+        return {
+            "salary_advances": advances,
+            "salary_cuts": cuts,
+            "salary_balance_modifications": modifications,
+        }[collection]
+
+    async def capture_insert(collection, data):
+        assert collection == "salary_balance_modifications"
+        record = {
+            **data,
+            "id": f"modification-{len(modifications) + 1}",
+            "created_at": f"2026-11-01T10:00:0{len(modifications)}+00:00",
+        }
+        modifications.append(record)
+        return record
+
+    async def no_audit(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(server, "require_admin", lambda _user: None)
+    monkeypatch.setattr(server, "today_str", lambda: "2026-11-01")
+    monkeypatch.setattr(server, "listall", fake_listall)
+    monkeypatch.setattr(server, "insert", capture_insert)
+    monkeypatch.setattr(server, "log_audit", no_audit)
+    monkeypatch.setattr(
+        server,
+        "db",
+        SimpleNamespace(employees=SimpleNamespace(find_one=find_employee)),
+    )
+    user = {"id": "admin-1", "email": "admin@example.com", "role": "admin"}
+
+    first = asyncio.run(server.modify_salary_balance(
+        server.SalaryBalanceModificationIn(
+            employee_id=employee["id"], amount=1000,
+        ),
+        user=user,
+    ))
+    second = asyncio.run(server.modify_salary_balance(
+        server.SalaryBalanceModificationIn(
+            employee_id=employee["id"], amount=1200,
+        ),
+        user=user,
+    ))
+
+    assert first["previous_balance"] == 2500
+    assert first["new_balance"] == 1000
+    assert first["date"] == "2026-11-01"
+    assert first["modified_by"] == "admin-1"
+    assert first["modified_by_email"] == "admin@example.com"
+    assert second["previous_balance"] == 1000
+    assert second["new_balance"] == 1200
+    assert advances[0]["amount"] == 3000
+    assert cuts[0]["amount"] == 500
+
+
+def test_balance_replacement_rejects_employee_outside_active_company(monkeypatch):
+    async def no_employee(_query, _projection=None):
+        return None
+
+    async def no_insert(*_args, **_kwargs):
+        raise AssertionError("A replacement must not be inserted for an inaccessible employee")
+
+    monkeypatch.setattr(server, "require_admin", lambda _user: None)
+    monkeypatch.setattr(server, "insert", no_insert)
+    monkeypatch.setattr(
+        server,
+        "db",
+        SimpleNamespace(employees=SimpleNamespace(find_one=no_employee)),
+    )
+
+    try:
+        asyncio.run(server.modify_salary_balance(
+            server.SalaryBalanceModificationIn(
+                employee_id="employee-from-another-company", amount=100,
+            ),
+            user={"id": "admin-1", "role": "admin"},
+        ))
+    except server.HTTPException as error:
+        assert error.status_code == 404
+    else:
+        raise AssertionError("Expected employees outside the active company to be inaccessible")

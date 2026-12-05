@@ -10848,6 +10848,11 @@ class SalaryCutIn(BaseModel):
     amount: float = Field(ge=0)
     notes: Optional[str] = ""
 
+class SalaryBalanceModificationIn(BaseModel):
+    employee_id: str
+    amount: float = Field(ge=0)
+    notes: Optional[str] = ""
+
 class SalaryRateIn(BaseModel):
     hourly_rate: Optional[float] = Field(default=None, ge=0.01)
     weekly_salary: Optional[float] = Field(default=None, gt=0)
@@ -11117,6 +11122,69 @@ def salary_period_dates(start_date, end_date):
     return start_date, end_date
 
 
+def salary_balance_ledger(advances, cuts, modifications):
+    events = [
+        {
+            "id": item.get("id"), "type": "advance", "date": item.get("date", ""),
+            "recorded_at": item.get("created_at", ""), "amount": r2(item.get("amount", 0)),
+            "notes": item.get("notes", ""), "_sort_at": item.get("created_at") or item.get("date", ""),
+        }
+        for item in advances
+    ] + [
+        {
+            "id": item.get("id"), "type": "cut", "date": item.get("end_date", ""),
+            "start_date": item.get("start_date", ""), "end_date": item.get("end_date", ""),
+            "recorded_at": item.get("updated_at") or item.get("created_at", ""),
+            "amount": r2(item.get("amount", 0)), "notes": item.get("notes", ""),
+            "_sort_at": item.get("updated_at") or item.get("created_at") or item.get("end_date", ""),
+        }
+        for item in cuts
+    ] + [
+        {
+            "id": item.get("id"), "type": "modification", "date": item.get("date", ""),
+            "recorded_at": item.get("created_at", ""),
+            "previous_balance": r2(item.get("previous_balance", 0)),
+            "new_balance": r2(item.get("new_balance", 0)),
+            "amount": r2(D(item.get("new_balance", 0)) - D(item.get("previous_balance", 0))),
+            "notes": item.get("notes", ""),
+            "modified_by": item.get("modified_by"),
+            "modified_by_email": item.get("modified_by_email", ""),
+            "_sort_at": item.get("created_at") or item.get("date", ""),
+        }
+        for item in modifications
+    ]
+    events.sort(key=lambda item: (item["_sort_at"], item["id"] or ""))
+
+    running_balance = Decimal("0")
+    for event in events:
+        event["balance_before"] = r2(running_balance)
+        if event["type"] == "modification":
+            running_balance = D(event["new_balance"])
+        elif event["type"] == "advance":
+            running_balance += D(event["amount"])
+        else:
+            running_balance -= D(event["amount"])
+        event["balance_after"] = r2(running_balance)
+    return events, r2(running_balance)
+
+
+def salary_balance_at(events, cutoff, *, inclusive):
+    running_balance = Decimal("0")
+    for event in sorted(
+        events,
+        key=lambda item: (item["date"], item["_sort_at"], item["id"] or ""),
+    ):
+        if event["date"] > cutoff or (not inclusive and event["date"] == cutoff):
+            continue
+        if event["type"] == "modification":
+            running_balance = D(event["new_balance"])
+        elif event["type"] == "advance":
+            running_balance += D(event["amount"])
+        else:
+            running_balance -= D(event["amount"])
+    return r2(running_balance)
+
+
 def is_full_calendar_month(start_date, end_date):
     start = date.fromisoformat(start_date)
     end = date.fromisoformat(end_date)
@@ -11129,12 +11197,13 @@ def is_full_calendar_month(start_date, end_date):
 async def salary_report(start_date, end_date, *, include_monthly_salaries=False):
     salary_period_dates(start_date, end_date)
     full_month_period = is_full_calendar_month(start_date, end_date)
-    employees, attendance, piece_records, advances, cuts = await asyncio.gather(
+    employees, attendance, piece_records, advances, cuts, modifications = await asyncio.gather(
         listall("employees", sort=("name", 1), limit=None),
         listall("attendance", {"date": {"$gte": start_date, "$lte": end_date}}, ("date", 1), limit=None),
         listall("piece_production", {"date": {"$gte": start_date, "$lte": end_date}}, ("date", 1), limit=None),
         listall("salary_advances", {"voided": {"$ne": True}}, limit=None),
         listall("salary_cuts", {"voided": {"$ne": True}}, limit=None),
+        listall("salary_balance_modifications", {"voided": {"$ne": True}}, limit=None),
     )
     result = []
     (
@@ -11309,8 +11378,9 @@ async def salary_report(start_date, end_date, *, include_monthly_salaries=False)
             overtime_hours = sum(day["overtime_hours"] for day in days)
         employee_advances = [item for item in advances if item.get("employee_id") == employee["id"]]
         employee_cuts = [item for item in cuts if item.get("employee_id") == employee["id"]]
-        all_advance_total = sum((D(item.get("amount", 0)) for item in employee_advances), Decimal("0"))
-        all_cut_total = sum((D(item.get("amount", 0)) for item in employee_cuts), Decimal("0"))
+        employee_modifications = [
+            item for item in modifications if item.get("employee_id") == employee["id"]
+        ]
         period_cut = r2(sum(
             (
                 D(item.get("amount", 0))
@@ -11381,7 +11451,9 @@ async def salary_report(start_date, end_date, *, include_monthly_salaries=False)
                 monthly_pay if is_monthly_fixed else r2(regular_pay + overtime_pay)
             )
         cut = period_cut
-        balance = all_advance_total - all_cut_total
+        balance_history, balance = salary_balance_ledger(
+            employee_advances, employee_cuts, employee_modifications,
+        )
         balance_period_start = (
             payroll_month_start.isoformat()
             if is_monthly_fixed and include_monthly_salaries else start_date
@@ -11390,44 +11462,13 @@ async def salary_report(start_date, end_date, *, include_monthly_salaries=False)
             payroll_month_end.isoformat()
             if is_monthly_fixed and include_monthly_salaries else end_date
         )
-        balance_before_period = sum(
-            (D(item.get("amount", 0)) for item in employee_advances if item.get("date", "") < balance_period_start),
-            Decimal("0"),
-        ) - sum(
-            (D(item.get("amount", 0)) for item in employee_cuts if item.get("end_date", "") < balance_period_start),
-            Decimal("0"),
+        balance_before_period = salary_balance_at(
+            balance_history, balance_period_start, inclusive=False,
         )
-        balance_through_period = sum(
-            (D(item.get("amount", 0)) for item in employee_advances if item.get("date", "") <= balance_period_end),
-            Decimal("0"),
-        ) - sum(
-            (D(item.get("amount", 0)) for item in employee_cuts if item.get("end_date", "") <= balance_period_end),
-            Decimal("0"),
+        balance_through_period = salary_balance_at(
+            balance_history, balance_period_end, inclusive=True,
         )
-        balance_history = [
-            {
-                "id": item.get("id"), "type": "advance", "date": item.get("date", ""),
-                "recorded_at": item.get("created_at", ""), "amount": r2(item.get("amount", 0)),
-                "notes": item.get("notes", ""), "_sort_at": item.get("created_at", ""),
-            }
-            for item in employee_advances
-        ] + [
-            {
-                "id": item.get("id"), "type": "cut", "date": item.get("end_date", ""),
-                "start_date": item.get("start_date", ""), "end_date": item.get("end_date", ""),
-                "recorded_at": item.get("updated_at") or item.get("created_at", ""),
-                "amount": r2(item.get("amount", 0)), "notes": item.get("notes", ""),
-                "_sort_at": item.get("updated_at") or item.get("created_at", ""),
-            }
-            for item in employee_cuts
-        ]
-        balance_history.sort(key=lambda item: (item["date"], item["_sort_at"], item["type"]))
-        running_balance = Decimal("0")
         for transaction in balance_history:
-            transaction["balance_before"] = r2(running_balance)
-            amount = D(transaction["amount"])
-            running_balance += amount if transaction["type"] == "advance" else -amount
-            transaction["balance_after"] = r2(running_balance)
             transaction.pop("_sort_at")
         net_and_balance = calculate_net_and_balance(
             gross,
@@ -11474,7 +11515,7 @@ async def salary_report(start_date, end_date, *, include_monthly_salaries=False)
             "balance_before_period": r2(balance_before_period),
             "balance_after_period": r2(balance_through_period),
             "balance": r2(balance),
-            "available_balance": r2(balance_through_period + D(cut)),
+            "available_balance": r2(D(balance_through_period) + D(cut)),
             "balance_history": balance_history,
             "cut": cut,
             "net_salary": r2(net_and_balance["net_pay"]),
@@ -12208,6 +12249,45 @@ async def add_salary_advance(body: SalaryAdvanceIn, user=Depends(get_current_use
     await log_audit("salary_advance", record["id"], "created", user, after=record)
     return record
 
+@api.post("/salaries/balance-modifications")
+async def modify_salary_balance(
+    body: SalaryBalanceModificationIn, user=Depends(get_current_user),
+):
+    require_admin(user)
+    employee = await db.employees.find_one({"id": body.employee_id}, {"_id": 0})
+    if not employee:
+        raise HTTPException(404, "Employee not found")
+
+    advances, cuts, modifications = await asyncio.gather(
+        listall("salary_advances", {
+            "employee_id": body.employee_id, "voided": {"$ne": True},
+        }, limit=None),
+        listall("salary_cuts", {
+            "employee_id": body.employee_id, "voided": {"$ne": True},
+        }, limit=None),
+        listall("salary_balance_modifications", {
+            "employee_id": body.employee_id, "voided": {"$ne": True},
+        }, limit=None),
+    )
+    _history, previous_balance = salary_balance_ledger(advances, cuts, modifications)
+    record = await insert("salary_balance_modifications", {
+        "employee_id": body.employee_id,
+        "employee_name": employee.get("name", ""),
+        "date": today_str(),
+        "previous_balance": previous_balance,
+        "new_balance": r2(D(body.amount)),
+        "modified_by": user.get("id"),
+        "modified_by_email": user.get("email", ""),
+        "notes": body.notes or "",
+        "voided": False,
+    })
+    await log_audit(
+        "salary_balance_modification", record["id"], "saved", user,
+        before={"balance": previous_balance},
+        after=record,
+    )
+    return record
+
 @api.delete("/salaries/history/{eid}")
 async def clear_salary_history(eid: str, user=Depends(get_current_user)):
     require_admin(user)
@@ -12216,6 +12296,7 @@ async def clear_salary_history(eid: str, user=Depends(get_current_user)):
         raise HTTPException(404, "Employee not found")
     advances = await listall("salary_advances", {"employee_id": eid})
     cuts = await listall("salary_cuts", {"employee_id": eid})
+    modifications = await listall("salary_balance_modifications", {"employee_id": eid})
     await db.salary_advances.update_many(
         {"employee_id": eid, "voided": {"$ne": True}},
         {"$set": {"voided": True, "voided_at": now_iso(), "voided_by": user.get("id")}},
@@ -12224,12 +12305,22 @@ async def clear_salary_history(eid: str, user=Depends(get_current_user)):
         {"employee_id": eid, "voided": {"$ne": True}},
         {"$set": {"voided": True, "voided_at": now_iso(), "voided_by": user.get("id")}},
     )
+    await db.salary_balance_modifications.update_many(
+        {"employee_id": eid, "voided": {"$ne": True}},
+        {"$set": {"voided": True, "voided_at": now_iso(), "voided_by": user.get("id")}},
+    )
     await log_audit(
         "salary_balance_history", eid, "cleared", user,
-        before={"employee_name": employee.get("name", ""), "advances": advances, "cuts": cuts},
+        before={
+            "employee_name": employee.get("name", ""), "advances": advances,
+            "cuts": cuts, "modifications": modifications,
+        },
         after={"employee_name": employee.get("name", ""), "outstanding_balance": 0, "voided": True},
     )
-    return {"ok": True, "archived_advances": len(advances), "archived_cuts": len(cuts)}
+    return {
+        "ok": True, "archived_advances": len(advances), "archived_cuts": len(cuts),
+        "archived_modifications": len(modifications),
+    }
 
 @api.post("/salaries/cuts")
 async def save_salary_cut(body: SalaryCutIn, user=Depends(get_current_user)):

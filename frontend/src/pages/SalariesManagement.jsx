@@ -968,13 +968,26 @@ export default function SalariesManagement() {
   };
 
   const saveAdvance = async () => {
-    if (!advanceModal || !(Number(advanceModal.amount) > 0)) return toast.error("Enter an amount greater than zero.");
+    if (!advanceModal) return;
+    const amount = Number(advanceModal.amount);
+    if (!Number.isFinite(amount) || amount < 0 || (!advanceModal.modify && amount === 0)) {
+      return toast.error(advanceModal.modify ? "Enter a balance of zero or greater." : "Enter an amount greater than zero.");
+    }
     try {
-      await api.post("/salaries/advances", {
-        ...advanceModal,
-        amount: Number(advanceModal.amount),
-      });
-      toast.success("Borrowed balance added. Previous paid payrolls were not changed.");
+      if (advanceModal.modify) {
+        await api.post("/salaries/balance-modifications", {
+          employee_id: advanceModal.employee_id,
+          amount,
+          notes: advanceModal.notes,
+        });
+        toast.success("Balance replaced. Advances, cuts, and payroll were not changed.");
+      } else {
+        await api.post("/salaries/advances", {
+          ...advanceModal,
+          amount,
+        });
+        toast.success("Borrowed balance added. Previous paid payrolls were not changed.");
+      }
       setAdvanceModal(null);
       const reloaded = await reload({ showLoading: false, resetExpanded: false });
       updateBalanceHistoryModal(reloaded?.report, advanceModal.employee_id);
@@ -988,7 +1001,7 @@ export default function SalariesManagement() {
     const employee = balanceHistoryModal;
     if (!employee.balance_history?.length) return;
     const confirmed = window.confirm(
-      "Delete all balance additions and cuts for " + employee.name
+      "Delete all balance additions, cuts, and replacements for " + employee.name
       + "? This resets the outstanding balance to zero. The change will be recorded in the audit history.",
     );
     if (!confirmed) return;
@@ -1868,7 +1881,7 @@ export default function SalariesManagement() {
                       onPaymentDateChange={(value) => setPaymentDates((current) => ({ ...current, [employee.employee_id]: value }))}
                       saving={!!savingIds[employee.employee_id]}
                       onSaveRate={() => saveRate(employee)}
-                      onAddAdvance={() => setAdvanceModal({ employee_id: employee.employee_id, employee_name: employee.name, amount: "", date: today(), notes: "" })}
+                      onAddAdvance={() => setAdvanceModal({ employee_id: employee.employee_id, employee_name: employee.name, amount: "", date: today(), notes: "", modify: false })}
                       onCutBalance={() => setCutModal({
                         employee,
                         amount: "",
@@ -1914,12 +1927,30 @@ export default function SalariesManagement() {
 
       <Modal open={!!advanceModal} onClose={() => setAdvanceModal(null)} title={"Add borrowed balance — " + (advanceModal?.employee_name || "")}>
         {advanceModal && <div className="space-y-4">
-          <Input label="Amount borrowed (R)" type="number" min="0.01" step="0.01" value={advanceModal.amount} onChange={(event) => setAdvanceModal({ ...advanceModal, amount: event.target.value })} data-testid="salary-advance-amount" />
-          <Input label="Date" type="date" value={advanceModal.date} onChange={(event) => setAdvanceModal({ ...advanceModal, date: event.target.value })} />
+          <label className="flex items-center gap-2 text-sm font-medium text-slate-700">
+            <input
+              type="checkbox"
+              checked={!!advanceModal.modify}
+              onChange={(event) => setAdvanceModal({ ...advanceModal, modify: event.target.checked })}
+              data-testid="salary-balance-modify"
+            />
+            MODIFICA
+          </label>
+          <Input
+            label={advanceModal.modify ? "New balance (R)" : "Amount borrowed (R)"}
+            type="number"
+            min={advanceModal.modify ? "0" : "0.01"}
+            step="0.01"
+            value={advanceModal.amount}
+            onChange={(event) => setAdvanceModal({ ...advanceModal, amount: event.target.value })}
+            data-testid={advanceModal.modify ? "salary-balance-modification-amount" : "salary-advance-amount"}
+          />
+          {!advanceModal.modify && <Input label="Date" type="date" value={advanceModal.date} onChange={(event) => setAdvanceModal({ ...advanceModal, date: event.target.value })} />}
+          {advanceModal.modify && <p className="text-xs text-slate-500">The replacement date and your user account will be recorded automatically.</p>}
           <Input label="Notes" value={advanceModal.notes} onChange={(event) => setAdvanceModal({ ...advanceModal, notes: event.target.value })} />
           <div className="flex justify-end gap-2">
             <Btn variant="outline" onClick={() => setAdvanceModal(null)}>Cancel</Btn>
-            <Btn onClick={saveAdvance}>Save borrowed balance</Btn>
+            <Btn onClick={saveAdvance}>{advanceModal.modify ? "Replace Balance" : "Save borrowed balance"}</Btn>
           </div>
         </div>}
       </Modal>
@@ -1977,7 +2008,7 @@ export default function SalariesManagement() {
       <Modal
         open={!!balanceHistoryModal}
         onClose={() => setBalanceHistoryModal(null)}
-        title={"Balance cut/add history — " + (balanceHistoryModal?.name || "")}
+        title={"Balance history — " + (balanceHistoryModal?.name || "")}
       >
         {balanceHistoryModal && <div className="space-y-4">
           <div className="rounded-xl bg-slate-50 p-4">
@@ -1990,20 +2021,26 @@ export default function SalariesManagement() {
                 <li key={entry.type + "-" + entry.id} className="flex items-start justify-between gap-4 rounded-xl border border-slate-200 p-3">
                   <div className="min-w-0">
                     <p className="font-semibold text-slate-900">
-                      {entry.type === "advance" ? "Borrowed amount added" : "Balance cut"}
+                      {entry.type === "advance"
+                        ? "Borrowed amount added"
+                        : entry.type === "cut" ? "Balance cut" : "Balance replaced"}
                     </p>
                     <p className="mt-1 text-xs text-slate-500">
-                      {entry.type === "advance" ? "Taken" : "Cut"} on {entry.date || "Date unavailable"}
+                      {entry.type === "advance"
+                        ? "Taken"
+                        : entry.type === "cut" ? "Cut" : "Modified"} on {entry.date || "Date unavailable"}
                     </p>
+                    {entry.type === "modification" && <p className="mt-1 text-xs text-slate-600">Previous {fmtMoney(entry.previous_balance)} → New {fmtMoney(entry.new_balance)}</p>}
+                    {entry.type === "modification" && entry.modified_by_email && <p className="mt-1 text-xs text-slate-500">By {entry.modified_by_email}</p>}
                     {entry.notes && <p className="mt-1 break-words text-xs text-slate-600">{entry.notes}</p>}
                   </div>
-                  <strong className={"shrink-0 font-mono " + (entry.type === "advance" ? "text-amber-700" : "text-emerald-700")}>
-                    {entry.type === "advance" ? "+" : "−"}{fmtMoney(entry.amount)}
+                  <strong className={"shrink-0 font-mono " + (entry.type === "advance" ? "text-amber-700" : entry.type === "cut" ? "text-emerald-700" : "text-blue-700")}>
+                    {entry.type === "advance" ? "+" : entry.type === "cut" ? "−" : ""}{entry.type === "modification" ? fmtMoney(entry.new_balance) : fmtMoney(entry.amount)}
                   </strong>
                 </li>
               ))}
             </ol>
-          ) : <p className="rounded-xl border border-slate-200 p-4 text-sm text-slate-500">No balance additions or cuts recorded yet.</p>}
+          ) : <p className="rounded-xl border border-slate-200 p-4 text-sm text-slate-500">No balance activity recorded yet.</p>}
           <div className="flex flex-wrap justify-between gap-2">
             <Btn
               variant="outline"

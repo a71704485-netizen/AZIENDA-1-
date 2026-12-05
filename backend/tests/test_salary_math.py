@@ -20,7 +20,7 @@ def test_target_tailors_salary_report_applies_daily_piece_rates(monkeypatch):
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
 
@@ -100,7 +100,7 @@ def test_custom_hours_after_17_are_paid_at_twenty_one_rand_per_hour(monkeypatch)
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
 
@@ -262,7 +262,7 @@ def test_report_pays_manual_overtime_separately_from_regular_hours(monkeypatch):
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
 
@@ -329,7 +329,7 @@ def test_fixed_weekly_salary_1100_for_four_days_and_five_overtime_hours(monkeypa
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
 
@@ -363,7 +363,7 @@ def test_fixed_weekly_salary_six_days_is_full_salary(monkeypatch):
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
 
@@ -409,7 +409,7 @@ def test_salary_report_pays_only_hours_after_17_as_overtime(monkeypatch):
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
 
@@ -455,7 +455,7 @@ def test_full_six_day_attendance_earns_the_fixed_weekly_salary(monkeypatch):
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
 
@@ -492,7 +492,7 @@ def test_weekly_salary_is_proportional_to_present_and_half_days(monkeypatch):
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
 
@@ -528,7 +528,7 @@ def test_five_weekdays_earn_five_sixths_of_fixed_weekly_salary(monkeypatch):
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
 
@@ -562,7 +562,7 @@ def test_fixed_manager_and_housemaid_are_always_present_for_salary_only(monkeypa
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
 
@@ -586,7 +586,7 @@ def test_monthly_fixed_salary_is_paid_once_for_a_complete_month(monkeypatch):
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
 
@@ -610,7 +610,7 @@ def test_monthly_fixed_salary_is_not_repeated_in_a_partial_month(monkeypatch):
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
 
@@ -639,7 +639,7 @@ def test_monthly_fixed_salary_can_be_explicitly_included_in_a_weekly_report(monk
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
 
@@ -683,7 +683,7 @@ def test_empty_cross_month_week_still_returns_salary_rows_and_queries_inclusive_
 
     async def fake_listall(collection, flt=None, *_args, **_kwargs):
         queries[collection] = flt
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
 
@@ -726,7 +726,7 @@ def test_yaseen_uncle_november_salary_does_not_apply_an_automatic_balance_deduct
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
 
@@ -756,7 +756,7 @@ def test_yaseen_uncle_monthly_report_uses_only_the_manual_balance_deduction(monk
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
 
@@ -779,7 +779,7 @@ def test_yaseen_uncle_is_not_paid_monthly_in_a_partial_november_period(monkeypat
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
 
@@ -809,7 +809,7 @@ def test_salary_report_sums_duplicate_cuts_for_the_selected_period(monkeypatch):
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
 
@@ -840,7 +840,7 @@ def test_missing_monthly_salary_is_not_replaced_by_a_weekly_default_and_unmatche
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
 
@@ -884,7 +884,7 @@ def test_salary_report_resolves_unique_employee_name_references_in_memory(monkey
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
     report = asyncio.run(server.salary_report("2026-11-02", "2026-11-07"))
@@ -915,7 +915,7 @@ def test_salary_report_does_not_guess_ambiguous_employee_name_matches(monkeypatc
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
     report = asyncio.run(server.salary_report("2026-11-02", "2026-11-07"))
@@ -946,7 +946,7 @@ def test_salary_report_prefers_explicit_merged_employee_reference(monkeypatch):
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
     report = asyncio.run(server.salary_report("2026-11-02", "2026-11-07"))
@@ -972,7 +972,7 @@ def test_explicit_monthly_salary_without_monthly_rate_remains_incomplete(monkeyp
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
     report = asyncio.run(server.salary_report("2026-11-02", "2026-11-07"))
@@ -1011,7 +1011,7 @@ def test_salary_reference_resolution_stays_within_each_active_company(monkeypatc
 
         async def fake_listall(collection, *_args, **_kwargs):
             assert server.active_company_id.get() == company_id
-            return records[collection]
+            return records.get(collection, [])
 
         monkeypatch.setattr(server, "listall", fake_listall)
         token = server.active_company_id.set(company_id)
@@ -1047,7 +1047,7 @@ def test_monthly_report_includes_manual_cuts_from_each_weekly_payroll(monkeypatc
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
 
@@ -1073,7 +1073,7 @@ def test_salary_report_live_balance_includes_new_advance_in_current_week(monkeyp
     }
 
     async def fake_listall(collection, *_args, **_kwargs):
-        return records[collection]
+        return records.get(collection, [])
 
     monkeypatch.setattr(server, "listall", fake_listall)
 
@@ -1086,3 +1086,86 @@ def test_salary_report_live_balance_includes_new_advance_in_current_week(monkeyp
     assert result["balance_before_period"] == 0
     assert result["balance_after_period"] == 800
     assert result["period_remaining_balance"] == 800
+
+
+def test_salary_report_replays_multiple_balance_replacements_and_later_activity(monkeypatch):
+    employee = {"id": "employee-replaced-balance", "name": "Worker", "weekly_salary": 600}
+    records = {
+        "employees": [employee],
+        "attendance": [],
+        "piece_production": [],
+        "salary_advances": [{
+            "id": "advance-before-replacement",
+            "employee_id": employee["id"],
+            "date": "2026-10-01",
+            "created_at": "2026-10-01T10:00:00+00:00",
+            "amount": 2500,
+        }, {
+            "id": "advance-after-replacement",
+            "employee_id": employee["id"],
+            "date": "2026-11-02",
+            "created_at": "2026-11-02T10:00:00+00:00",
+            "amount": 200,
+        }, {
+            "id": "advance-after-second-replacement",
+            "employee_id": employee["id"],
+            "date": "2026-11-05",
+            "created_at": "2026-11-05T10:00:00+00:00",
+            "amount": 100,
+        }],
+        "salary_cuts": [{
+            "id": "cut-after-replacement",
+            "employee_id": employee["id"],
+            "start_date": "2026-11-02",
+            "end_date": "2026-11-03",
+            "created_at": "2026-11-03T10:00:00+00:00",
+            "amount": 150,
+        }, {
+            "id": "cut-after-second-replacement",
+            "employee_id": employee["id"],
+            "start_date": "2026-11-02",
+            "end_date": "2026-11-06",
+            "created_at": "2026-11-06T10:00:00+00:00",
+            "amount": 50,
+        }],
+        "salary_balance_modifications": [{
+            "id": "replacement-one",
+            "employee_id": employee["id"],
+            "date": "2026-11-01",
+            "created_at": "2026-11-01T10:00:00+00:00",
+            "previous_balance": 2500,
+            "new_balance": 1000,
+            "modified_by": "admin-1",
+            "modified_by_email": "admin@example.com",
+        }, {
+            "id": "replacement-two",
+            "employee_id": employee["id"],
+            "date": "2026-11-04",
+            "created_at": "2026-11-04T10:00:00+00:00",
+            "previous_balance": 1050,
+            "new_balance": 900,
+            "modified_by": "admin-1",
+            "modified_by_email": "admin@example.com",
+        }],
+    }
+
+    async def fake_listall(collection, *_args, **_kwargs):
+        return records.get(collection, [])
+
+    monkeypatch.setattr(server, "listall", fake_listall)
+
+    result = asyncio.run(server.salary_report(
+        "2026-11-02", "2026-11-07",
+    ))["employees"][0]
+
+    assert result["balance"] == 950
+    assert result["balance_before_period"] == 1000
+    assert result["balance_after_period"] == 950
+    assert [entry["type"] for entry in result["balance_history"]] == [
+        "advance", "modification", "advance", "cut", "modification",
+        "advance", "cut",
+    ]
+    assert result["balance_history"][1]["previous_balance"] == 2500
+    assert result["balance_history"][1]["new_balance"] == 1000
+    assert result["balance_history"][4]["previous_balance"] == 1050
+    assert result["balance_history"][4]["new_balance"] == 900
