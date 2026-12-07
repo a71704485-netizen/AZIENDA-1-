@@ -3,6 +3,7 @@ import { toast } from "sonner";
 import { api, apiError } from "@/lib/api";
 import { today } from "@/lib/format";
 import { calculateAttendanceHours } from "@/lib/attendanceHours.mjs";
+import { attendanceStatusMatchesFilter } from "@/lib/attendanceFilters.mjs";
 import { Card, Btn, Input, Select, Modal, PageHeader, Empty } from "@/components/common";
 import { Users, Plus, CheckCheck, Pencil, CalendarCheck, Wallet, Trash2, Download } from "lucide-react";
 import SalariesManagement from "@/pages/SalariesManagement";
@@ -52,6 +53,7 @@ export default function Attendance() {
   const [departmentSaving, setDepartmentSaving] = useState(false);
   const [busy, setBusy] = useState(false);
   const [employeeSearch, setEmployeeSearch] = useState("");
+  const [attendanceFilter, setAttendanceFilter] = useState("all");
   const [attendanceReportDownloading, setAttendanceReportDownloading] = useState(false);
   const [attendanceSaving, setAttendanceSaving] = useState({});
   const [section, setSection] = useState("attendance");
@@ -118,16 +120,19 @@ export default function Attendance() {
     if (!isSuperIqFoam) return status;
     return ["Present", "Half Day"].includes(status) ? "Present" : "Absent";
   };
+  const present = active.filter((e) => ["Present", "Half Day"].includes(statusOf(e.id))).length;
+  const absent = active.filter((e) => statusOf(e.id) === "Absent").length;
+  const visibleEmployees = active.filter((employee) =>
+    attendanceStatusMatchesFilter(statusOf(employee.id), attendanceFilter),
+  );
   const groups = useMemo(() => {
     const g = {};
-    active.forEach((e) => {
+    visibleEmployees.forEach((e) => {
       const department = employeeDepartment(e);
       (g[department] ||= []).push(e);
     });
     return Object.entries(g).sort(([a], [b]) => a.localeCompare(b));
-  }, [active]);
-  const present = active.filter((e) => ["Present", "Half Day"].includes(statusOf(e.id))).length;
-  const absent = active.filter((e) => statusOf(e.id) === "Absent").length;
+  }, [visibleEmployees]);
 
   const applyAttendanceRecord = (employeeId, attendanceDate, previousStatus, nextStatus) => {
     const wasPresent = ["Present", "Half Day"].includes(previousStatus);
@@ -564,7 +569,27 @@ export default function Attendance() {
       setAttendanceReportDownloading(false);
     }
   };
-  const Stat = ({ l, v, cls, k }) => <Card className="p-4" data-testid={`att-${k}`}><p className="text-xs text-slate-400 uppercase font-semibold">{l}</p><p className={`text-2xl font-bold font-mono mt-1 ${cls}`}>{v}</p></Card>;
+  const Stat = ({ l, v, cls, k, onClick, selected }) => {
+    const content = <>
+      <p className="text-xs text-slate-400 uppercase font-semibold">{l}</p>
+      <p className={`text-2xl font-bold font-mono mt-1 ${cls}`}>{v}</p>
+    </>;
+    if (!onClick) return <Card className="p-4" data-testid={`att-${k}`}>{content}</Card>;
+    return (
+      <button
+        type="button"
+        onClick={onClick}
+        disabled={loading}
+        aria-pressed={selected}
+        className={`w-full rounded-lg border p-4 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30 ${
+          selected ? "border-primary bg-primary/5 shadow-sm" : "border-border bg-white hover:bg-slate-50"
+        }`}
+        data-testid={`att-${k}`}
+      >
+        {content}
+      </button>
+    );
+  };
 
   return (
     <div className="space-y-6">
@@ -614,13 +639,27 @@ export default function Attendance() {
         <div className="w-72"><Input label="Search employee" value={employeeSearch} onChange={(e) => setEmployeeSearch(e.target.value)} placeholder="Name, ID or department" data-testid="attendance-employee-search" /></div>
       </div>
       <div className={`grid grid-cols-2 ${isSuperIqFoam ? "lg:grid-cols-4" : "lg:grid-cols-5"} gap-4`}>
-        <Stat l="Present (day)" v={loading ? "..." : present} cls="text-emerald-600" k="day-present" />
-        <Stat l="Absent (day)" v={loading ? "..." : isSuperIqFoam ? active.length - present : absent} cls="text-red-600" k="day-absent" />
+        <Stat
+          l="Present (day)"
+          v={loading ? "..." : present}
+          cls="text-emerald-600"
+          k="day-present"
+          selected={attendanceFilter === "present"}
+          onClick={() => setAttendanceFilter((current) => current === "present" ? "all" : "present")}
+        />
+        <Stat
+          l="Absent (day)"
+          v={loading ? "..." : isSuperIqFoam ? active.length - present : absent}
+          cls="text-red-600"
+          k="day-absent"
+          selected={attendanceFilter === "absent"}
+          onClick={() => setAttendanceFilter((current) => current === "absent" ? "all" : "absent")}
+        />
         {!isSuperIqFoam && <Stat l="Not marked" v={loading ? "..." : active.length - present - absent} cls="text-slate-500" k="day-unmarked" />}
         <Stat l="Present days (week)" v={loading ? "..." : summary?.week_total ?? 0} cls="text-slate-800" k="week" />
         <Stat l="Present days (month)" v={loading ? "..." : summary?.month_total ?? 0} cls="text-slate-800" k="month" />
       </div>
-      {loading ? <Card><p className="p-6 text-sm text-slate-400" role="status">Loading employees...</p></Card> : active.length === 0 ? <Card><Empty icon={Users} title="No employees yet" hint="Add employees with the + Employee button." /></Card> : groups.map(([dept, list]) => (
+      {loading ? <Card><p className="p-6 text-sm text-slate-400" role="status">Loading employees...</p></Card> : active.length === 0 ? <Card><Empty icon={Users} title="No employees yet" hint="Add employees with the + Employee button." /></Card> : visibleEmployees.length === 0 ? <Card><Empty icon={Users} title={`No employees marked ${attendanceFilter} for this date`} hint="Choose another attendance filter or date." /></Card> : groups.map(([dept, list]) => (
         <Card key={dept} className="p-4">
           <p className="text-xs font-bold uppercase text-slate-500 mb-3">{dept} <span className="text-slate-300">· {list.length}</span></p>
           <div className="space-y-2">{list.map((e) => {

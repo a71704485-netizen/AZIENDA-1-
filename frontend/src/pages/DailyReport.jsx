@@ -573,6 +573,15 @@ export default function DailyReport() {
     }
   }, [reportDate]);
 
+  useEffect(() => {
+    if (viewMode !== "daily") return undefined;
+    const refreshDailyReport = () => {
+      if (reportRequestId.current > 0) void generateDailyReport();
+    };
+    window.addEventListener("erp:data-changed", refreshDailyReport);
+    return () => window.removeEventListener("erp:data-changed", refreshDailyReport);
+  }, [viewMode, generateDailyReport]);
+
   const financialValue = viewMode === "monthly" ? monthValue : weekDate;
   useEffect(() => {
     if (viewMode === "daily") return undefined;

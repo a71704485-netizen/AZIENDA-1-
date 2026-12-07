@@ -20,6 +20,7 @@ import {
 import { PAYMENT_METHODS } from "@/lib/paymentMethods";
 import { availableAdvancePayment } from "@/lib/advancePayments.mjs";
 import { canReinstateInvoicePayment, invoicePaymentActionPath } from "@/lib/paymentActions.mjs";
+import { invoiceOrderIdsFromSource } from "@/lib/invoiceSource.mjs";
 import {
   QUOTATION_STATUS_META,
   quotationAvailabilityStatus,
@@ -834,7 +835,7 @@ export default function InvoiceEditor({ express = false }) {
     date: inv.date,
     due_date: inv.due_date, zone: inv.zone, payment_terms: inv.payment_terms,
     reference: inv.reference, notes: inv.notes, destination: inv.destination || "",
-    order_ids: selectedDeliveryNote ? [selectedDeliveryNote] : [],
+    order_ids: invoiceOrderIdsFromSource(selectedDeliveryNote),
     cod_amount_due: isCod && inv.cod_amount_due !== "" && inv.cod_amount_due != null ? Number(inv.cod_amount_due) : null,
     cod_amount_collected: isCod && inv.cod_amount_collected !== "" && inv.cod_amount_collected != null ? Number(inv.cod_amount_collected) : null,
     items: inv.items.filter((it) => (it.category && it.size) || it.description).map((it) => {

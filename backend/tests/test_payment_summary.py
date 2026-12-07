@@ -217,6 +217,45 @@ def test_daily_report_uses_payment_date_not_record_creation_date(monkeypatch):
     assert [payment["id"] for payment in result] == ["backdated-payment"]
 
 
+def test_daily_report_excludes_reversed_payments(monkeypatch):
+    payments = [
+        {
+            "id": "active-payment", "invoice_id": "standard-invoice",
+            "date": "2026-11-06", "amount": 100,
+        },
+        {
+            "id": "reversed-payment", "invoice_id": "standard-invoice",
+            "date": "2026-11-06", "amount": 40, "reversed": True,
+        },
+    ]
+
+    async def daily_records(collection, selected_date, conditions=None, sort_field="date"):
+        if collection == "payments":
+            assert selected_date == "2026-11-06"
+            assert conditions == {
+                "archived": {"$ne": True},
+                "reversed": {"$ne": True},
+            }
+            return [
+                payment for payment in payments
+                if not payment.get("archived") and not payment.get("reversed")
+            ]
+        return []
+
+    class DailyReportDatabase(FakeDatabase):
+        def __getitem__(self, collection):
+            assert collection == "invoices"
+            return self.invoices
+
+    monkeypatch.setattr(server, "daily_report_records", daily_records)
+    monkeypatch.setattr(server, "db", DailyReportDatabase())
+
+    result = asyncio.run(server.get_daily_report("2026-11-06", user={}))
+
+    assert [payment["id"] for payment in result["payments"]] == ["active-payment"]
+    assert result["totals"]["received"] == 100
+
+
 def test_combined_payment_summary_counts_archived_and_orphan_payments_once(monkeypatch):
     payments = [
         {"id": "standard", "invoice_id": "standard-invoice", "express": False, "amount": 100},

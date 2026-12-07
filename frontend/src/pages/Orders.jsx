@@ -9,7 +9,11 @@ import { useAuth } from "@/context/AuthContext";
 import { DeliveryNote, orderLines } from "@/components/DeliveryNote";
 import { elementToPdf, printElement, printElements } from "@/lib/pdf";
 import BarcodeScanner from "@/components/BarcodeScanner";
-import { invoiceMatchesCustomer, invoiceOrderItems } from "@/lib/orderInvoiceSelection.mjs";
+import {
+  invoiceMatchesCustomer,
+  invoiceOrderItems,
+  normalizeInvoiceName,
+} from "@/lib/orderInvoiceSelection.mjs";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -474,18 +478,54 @@ export default function Orders() {
 
   const pickCustomer = (id) => {
     const c = customers.find((x) => x.id === id);
-    setModal({
-      ...modal,
-      customer_id: id,
-      customer_name: c?.name || "",
-      customer_address: c?.address || "",
-      customer_phone: c?.phone || "",
-      customer_email: c?.email || "",
-      invoice_id: "",
-      invoice_number: "",
-      destination: c?.city || c?.address || "",
-      items: [{ qty: "", category: "", size: "" }],
-      products: "",
+    setModal((current) => {
+      if (!current) return current;
+      if (current.customer_id === id) {
+        return { ...current, customer_name: c?.name || "" };
+      }
+      return {
+        ...current,
+        customer_id: id,
+        customer_name: c?.name || "",
+        customer_address: c?.address || "",
+        customer_phone: c?.phone || "",
+        customer_email: c?.email || "",
+        invoice_id: "",
+        invoice_number: "",
+        destination: c?.city || c?.address || "",
+        items: [{ qty: "", category: "", size: "" }],
+        products: "",
+      };
+    });
+  };
+
+  const setCustomerName = (name) => {
+    const customer = customers.find(
+      (item) => normalizeInvoiceName(item.name) === normalizeInvoiceName(name),
+    );
+    if (customer) {
+      pickCustomer(customer.id);
+      return;
+    }
+
+    setModal((current) => {
+      if (!current) return current;
+      const changedFromSavedCustomer = Boolean(current.customer_id);
+      return {
+        ...current,
+        customer_id: "",
+        customer_name: name,
+        customer_address: "",
+        customer_phone: "",
+        customer_email: "",
+        ...(changedFromSavedCustomer ? {
+          invoice_id: "",
+          invoice_number: "",
+          destination: "",
+          items: [{ qty: "", category: "", size: "" }],
+          products: "",
+        } : {}),
+      };
     });
   };
 
@@ -844,9 +884,17 @@ export default function Orders() {
       <Modal open={!!modal} onClose={() => setModal(null)} title={modal?.id ? `Edit Order ${modal.reference}` : "New Order"} wide>
         {modal && <div className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <Select label="Customer *" value={modal.customer_id} onChange={(e) => pickCustomer(e.target.value)} disabled={formDataLoading} data-testid="order-customer-select">
-              <option value="">{formDataLoading ? "Loading customers..." : "Select customer..."}</option>{customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-            </Select>
+            <Input
+              label="Customer *"
+              list="order-customer-options"
+              value={modal.customer_name || ""}
+              onChange={(event) => setCustomerName(event.target.value)}
+              disabled={formDataLoading}
+              data-testid="order-customer-select"
+            />
+            <datalist id="order-customer-options">
+              {customers.map((customer) => <option key={customer.id} value={customer.name} />)}
+            </datalist>
             {!modal.id && <Select label="Invoice" value={modal.invoice_id || ""} onChange={(e) => pickInvoice(e.target.value)} disabled={!modal.customer_id} data-testid="order-invoice-select">
               <option value="">Select an invoice...</option>
               {invoices.filter((invoice) => {

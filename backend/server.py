@@ -103,7 +103,10 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
 api = APIRouter(prefix="/api")
 backup_scheduler_task = None
 fleet_notification_scheduler_task = None
+invoiced_delivery_note_cleanup_task = None
 legacy_migration_task = None
+INVOICED_DELIVERY_NOTE_RETENTION = timedelta(days=7)
+INVOICED_DELIVERY_NOTE_CLEANUP_INTERVAL_SECONDS = 60 * 60
 
 
 def now_iso():
@@ -6778,6 +6781,16 @@ async def link_invoice_orders(invoice, user=None):
         before = await db.orders.find_one({"id": order_id}, {"_id": 0})
         if not before:
             raise HTTPException(409, "Selected order no longer exists")
+        linked_at = now_iso()
+        invoiced_at = before.get("invoiced_at")
+        if not invoiced_at and before.get("invoice_id") == invoice["id"]:
+            invoiced_at = (
+                invoice.get("issued_at")
+                or invoice.get("created_at")
+                or before.get("archived_at")
+                or before.get("updated_at")
+            )
+        invoiced_at = invoiced_at or invoice.get("issued_at") or invoice.get("created_at") or linked_at
         auto_archive = (
             (active_company_id.get() or DEFAULT_COMPANY_ID) == DEFAULT_COMPANY_ID
             and invoice.get("status") != "draft"
@@ -6785,12 +6798,13 @@ async def link_invoice_orders(invoice, user=None):
         order_updates = {
             "invoice_id": invoice["id"],
             "invoice_number": invoice.get("number") or invoice.get("reference") or "",
-            "updated_at": now_iso(),
+            "invoiced_at": invoiced_at,
+            "updated_at": linked_at,
         }
         if auto_archive and not before.get("archived"):
             order_updates.update({
                 "archived": True,
-                "archived_at": now_iso(),
+                "archived_at": linked_at,
                 "archived_by": (user or {}).get("id"),
             })
         result = await db.orders.update_one(
@@ -12618,6 +12632,69 @@ async def scheduled_fleet_notification_loop():
         if next_cycle <= now:
             next_cycle += timedelta(days=1)
         await asyncio.sleep(max(1, (next_cycle - now).total_seconds()))
+
+
+async def purge_expired_invoiced_delivery_notes(now=None):
+    cutoff = (now or datetime.now(timezone.utc)) - INVOICED_DELIVERY_NOTE_RETENTION
+    orders = await db.orders.find(
+        {"invoice_id": {"$exists": True, "$nin": [None, ""]}},
+        {"_id": 0},
+    ).to_list(None)
+    deleted_count = 0
+    for order in orders:
+        invoiced_at = (
+            order.get("invoiced_at")
+            or order.get("archived_at")
+            or order.get("updated_at")
+        )
+        if not order.get("id") or not order.get("invoice_id") or not invoiced_at:
+            continue
+        try:
+            if parse_dt(invoiced_at) > cutoff:
+                continue
+        except (TypeError, ValueError, OverflowError):
+            logging.warning(
+                "Skipping automatic delivery-note deletion for order %s with invalid invoice date",
+                order["id"],
+            )
+            continue
+
+        result = await db.orders.delete_one({
+            "id": order["id"],
+            "invoice_id": order["invoice_id"],
+        })
+        if result.deleted_count == 0:
+            continue
+        deleted_count += 1
+        await log_audit(
+            "order", order["id"], "automatically_deleted_after_invoice_retention",
+            None, before=order, after={"deleted": True},
+            reason="Automatically deleted 7 days after the invoice was created",
+        )
+        await emit_workflow_event("order.deleted", order)
+    return deleted_count
+
+
+async def scheduled_invoiced_delivery_note_cleanup_loop():
+    while True:
+        for company in COMPANY_PROFILES:
+            token = active_company_id.set(company["id"])
+            try:
+                deleted_count = await purge_expired_invoiced_delivery_notes()
+                if deleted_count:
+                    logging.info(
+                        "Automatically deleted %s invoiced delivery note(s) for %s",
+                        deleted_count, company["id"],
+                    )
+            except Exception:
+                logging.exception(
+                    "Automatic invoiced delivery-note cleanup failed for %s",
+                    company["id"],
+                )
+            finally:
+                active_company_id.reset(token)
+        await asyncio.sleep(INVOICED_DELIVERY_NOTE_CLEANUP_INTERVAL_SECONDS)
+
 
 class NotificationDismissIn(BaseModel):
     request_id: str = Field(min_length=8, max_length=100)
@@ -23363,6 +23440,7 @@ async def add_order(body: OrderIn, user=Depends(get_current_user)):
         if invoice.get("customer_id") != d.get("customer_id"):
             raise HTTPException(400, "Invoice must belong to the selected customer")
         d["invoice_number"] = invoice.get("number") or invoice.get("reference") or ""
+        d["invoiced_at"] = invoice.get("issued_at") or invoice.get("created_at") or now_iso()
     record = await insert("orders", d)
     await emit_workflow_event("order.created", record)
     return record
@@ -23402,6 +23480,13 @@ async def edit_order(oid: str, body: OrderIn, user=Depends(get_current_user)):
         if invoice.get("customer_id") != d.get("customer_id"):
             raise HTTPException(400, "Invoice must belong to the selected customer")
         d["invoice_number"] = invoice.get("number") or invoice.get("reference") or ""
+        d["invoiced_at"] = (
+            existing.get("invoiced_at")
+            if existing.get("invoice_id") == d["invoice_id"] and existing.get("invoiced_at")
+            else invoice.get("issued_at") or invoice.get("created_at") or now_iso()
+        )
+    else:
+        d["invoiced_at"] = None
     record = await update_doc("orders", oid, d)
     record.pop("signature_data", None)
     record.pop("driver_signature_data", None)
@@ -24777,7 +24862,8 @@ async def initialize_empty_company(company_id):
 
 @app.on_event("startup")
 async def on_startup():
-    global backup_scheduler_task, fleet_notification_scheduler_task, legacy_migration_task
+    global backup_scheduler_task, fleet_notification_scheduler_task
+    global invoiced_delivery_note_cleanup_task, legacy_migration_task
     startup_company = active_company_id.set(DEFAULT_COMPANY_ID)
     try:
         await seed()
@@ -24798,6 +24884,9 @@ async def on_startup():
         logging.warning("Notification/intercompany indexes not fully created: %s", error)
     fleet_notification_scheduler_task = asyncio.create_task(
         scheduled_fleet_notification_loop()
+    )
+    invoiced_delivery_note_cleanup_task = asyncio.create_task(
+        scheduled_invoiced_delivery_note_cleanup_loop()
     )
     status = backup_runtime_status()
     if status["configured"] and status["tools_available"]:
@@ -24969,6 +25058,12 @@ async def shutdown_db_client():
         fleet_notification_scheduler_task.cancel()
         try:
             await fleet_notification_scheduler_task
+        except asyncio.CancelledError:
+            pass
+    if invoiced_delivery_note_cleanup_task:
+        invoiced_delivery_note_cleanup_task.cancel()
+        try:
+            await invoiced_delivery_note_cleanup_task
         except asyncio.CancelledError:
             pass
     if backup_scheduler_task:
