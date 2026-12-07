@@ -20419,7 +20419,11 @@ async def get_daily_report(report_date: Optional[str] = None, user=Depends(get_c
         daily_report_records(
             "payments",
             selected_date,
-            {"archived": {"$ne": True}, "reversed": {"$ne": True}},
+            {
+                "archived": {"$ne": True},
+                "reversed": {"$ne": True},
+                "excluded_from_daily_report": {"$ne": True},
+            },
             "created_at",
         ),
         daily_report_records(
@@ -20546,6 +20550,11 @@ async def get_daily_report(report_date: Optional[str] = None, user=Depends(get_c
         "company_id": company_id,
         "company_name": company_name,
         "date": selected_date,
+        "can_exclude_payments": (
+            company_id == DEFAULT_COMPANY_ID
+            and selected_date == today_str()
+            and is_global_owner_account(user)
+        ),
         "day": date.fromisoformat(selected_date).strftime("%A"),
         "prepared_by": "Mr. Zuny",
         "main_invoice_no": invoices[0]["number"] if invoices else "",
@@ -20564,6 +20573,51 @@ async def get_daily_report(report_date: Optional[str] = None, user=Depends(get_c
             "diesel": dsum(row["amount"] for row in diesel_rows),
         },
     }
+
+
+@api.post("/daily-report/payments/{pid}/exclude")
+async def exclude_payment_from_daily_report(pid: str, user=Depends(get_current_user)):
+    require_global_owner(user)
+    if user.get("_active_company_id") != DEFAULT_COMPANY_ID:
+        raise HTTPException(403, "Payment exclusion is only available in the SuperIQFoam profile")
+
+    selected_date = today_str()
+    payment = await db.payments.find_one({"id": pid}, {"_id": 0})
+    if not payment:
+        raise HTTPException(404, "Payment not found")
+    if payment.get("archived") or payment.get("reversed"):
+        raise HTTPException(409, "Archived or reversed payments cannot be removed from the daily report")
+    if record_local_date(payment) != selected_date:
+        raise HTTPException(409, "Only payments dated today can be removed from today's daily report")
+    if payment.get("excluded_from_daily_report"):
+        return {"id": pid, "excluded_from_daily_report": True}
+
+    report = await get_daily_report(selected_date, user)
+    if not any(row.get("id") == pid for row in report["payments"]):
+        raise HTTPException(409, "This payment is not included in today's daily report")
+
+    updated = await db.payments.find_one_and_update(
+        {"id": pid, "excluded_from_daily_report": {"$ne": True}},
+        {"$set": {"excluded_from_daily_report": True}},
+        projection={"_id": 0},
+        return_document=ReturnDocument.AFTER,
+    )
+    if not updated:
+        current = await db.payments.find_one({"id": pid}, {"_id": 0})
+        if current and current.get("excluded_from_daily_report"):
+            return {"id": pid, "excluded_from_daily_report": True}
+        raise HTTPException(404, "Payment not found")
+
+    await log_audit(
+        "payment",
+        pid,
+        "excluded_from_daily_report",
+        user,
+        before={"excluded_from_daily_report": payment.get("excluded_from_daily_report", False)},
+        after={"excluded_from_daily_report": True},
+        reason="Removed from today's generated daily report by Global Owner",
+    )
+    return {"id": pid, "excluded_from_daily_report": True}
 
 def financial_period_range(period, value):
     if period == "weekly":

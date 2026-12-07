@@ -137,7 +137,7 @@ function ExpenseReportSection({ rows, total }) {
   );
 }
 
-function ReportTables({ report }) {
+function ReportTables({ report, onExcludePayment, excludingPaymentId }) {
   return (
     <div className="daily-report-grid">
       <ReportSection
@@ -163,6 +163,18 @@ function ReportTables({ report }) {
           { key: "invoice", label: "INV. NO.", render: (row) => row.invoice_number },
           { key: "amount", label: "AMOUNT", align: "right", render: (row) => formatMoney(row.amount) },
           { key: "notes", label: "NOTES", render: (row) => row.notes },
+          ...(report.can_exclude_payments && report.date === today() ? [{
+            key: "actions",
+            label: "",
+            align: "right",
+            render: (row) => <button
+              type="button"
+              onClick={() => onExcludePayment(row)}
+              disabled={excludingPaymentId === row.id}
+              className="rounded border border-red-200 px-2 py-1 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50"
+              aria-label={`Remove payment for ${row.client_name || "customer"} from today's daily report`}
+            >{excludingPaymentId === row.id ? "Removing..." : "Remove"}</button>,
+          }] : []),
         ]}
         rows={report.payments || []}
         totalLabel="Total Received"
@@ -538,6 +550,7 @@ export default function DailyReport() {
   const [financialLoading, setFinancialLoading] = useState(false);
   const [error, setError] = useState("");
   const [downloading, setDownloading] = useState(false);
+  const [excludingPaymentId, setExcludingPaymentId] = useState("");
 
   const reportRequestId = useRef(0);
   const companyName = report?.company_name || companyDailyReportName(user?.company_id);
@@ -649,6 +662,22 @@ export default function DailyReport() {
     }
   };
 
+  const excludePaymentFromDailyReport = async (payment) => {
+    if (!report?.can_exclude_payments || report.date !== today() || !payment?.id) return;
+    if (!window.confirm(
+      `Remove ${payment.client_name || "this customer's payment"} from today's Daily Report? The payment will remain in the customer payment records.`,
+    )) return;
+    setExcludingPaymentId(payment.id);
+    try {
+      await api.post(`/daily-report/payments/${encodeURIComponent(payment.id)}/exclude`, {});
+      toast.success("Payment removed from today's Daily Report. It remains in the payment records.");
+    } catch (requestError) {
+      toast.error(apiError(requestError));
+    } finally {
+      setExcludingPaymentId("");
+    }
+  };
+
   return (
     <div className="space-y-4">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
@@ -747,6 +776,11 @@ export default function DailyReport() {
 
       {viewMode === "daily" && loading && <div role="status" className="daily-report-loading">Generating daily report...</div>}
       {viewMode === "daily" && !loading && !report && !error && <div role="status" className="daily-report-loading">Select a date and generate the daily report to view or download it.</div>}
+      {viewMode === "daily" && report?.can_exclude_payments && report.date === today() && (
+        <p role="status" className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+          Global Owner · SuperIQFoam · today only. Removing a payment here hides it from this report; it does not delete the payment record.
+        </p>
+      )}
       {viewMode === "daily" && report && <div className="daily-report-paper">
         <header className="daily-report-heading">
           <div className="daily-report-company">{companyName}</div>
@@ -757,7 +791,11 @@ export default function DailyReport() {
             <span><strong>Company:</strong> {companyName}</span>
           </div>
         </header>
-        <ReportTables report={report} />
+        <ReportTables
+          report={report}
+          onExcludePayment={excludePaymentFromDailyReport}
+          excludingPaymentId={excludingPaymentId}
+        />
       </div>}
       {viewMode !== "daily" && <FinancialReport
         report={financialReport}

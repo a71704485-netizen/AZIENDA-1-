@@ -235,6 +235,7 @@ def test_daily_report_excludes_reversed_payments(monkeypatch):
             assert conditions == {
                 "archived": {"$ne": True},
                 "reversed": {"$ne": True},
+                "excluded_from_daily_report": {"$ne": True},
             }
             return [
                 payment for payment in payments
@@ -254,6 +255,116 @@ def test_daily_report_excludes_reversed_payments(monkeypatch):
 
     assert [payment["id"] for payment in result["payments"]] == ["active-payment"]
     assert result["totals"]["received"] == 100
+
+
+def test_daily_report_excludes_payments_removed_from_the_report(monkeypatch):
+    payments = [
+        {
+            "id": "included-payment", "invoice_id": "standard-invoice",
+            "date": "2026-11-06", "amount": 100,
+        },
+        {
+            "id": "excluded-payment", "invoice_id": "standard-invoice",
+            "date": "2026-11-06", "amount": 40,
+            "excluded_from_daily_report": True,
+        },
+    ]
+
+    async def daily_records(collection, selected_date, conditions=None, sort_field="date"):
+        if collection == "payments":
+            return [
+                payment for payment in payments
+                if not payment.get("excluded_from_daily_report")
+            ]
+        return []
+
+    class DailyReportDatabase(FakeDatabase):
+        def __getitem__(self, collection):
+            assert collection == "invoices"
+            return self.invoices
+
+    monkeypatch.setattr(server, "daily_report_records", daily_records)
+    monkeypatch.setattr(server, "db", DailyReportDatabase())
+
+    result = asyncio.run(server.get_daily_report("2026-11-06", user={}))
+
+    assert [payment["id"] for payment in result["payments"]] == ["included-payment"]
+    assert result["totals"]["received"] == 100
+
+
+def test_global_owner_can_exclude_a_payment_from_todays_report(monkeypatch):
+    payment = {
+        "id": "payment-1",
+        "date": "2026-12-07",
+        "amount": 100,
+    }
+
+    class Payments:
+        async def find_one(self, query, _projection=None):
+            return payment.copy() if query["id"] == payment["id"] else None
+
+        async def find_one_and_update(self, query, update, **_kwargs):
+            if query["id"] != payment["id"] or payment.get("excluded_from_daily_report"):
+                return None
+            payment.update(update["$set"])
+            return payment.copy()
+
+    class Database:
+        payments = Payments()
+
+    async def daily_report(_report_date, _user):
+        return {"payments": [{"id": payment["id"]}]}
+
+    audits = []
+
+    async def log_audit(*args, **kwargs):
+        audits.append((args, kwargs))
+
+    monkeypatch.setattr(server, "db", Database())
+    monkeypatch.setattr(server, "today_str", lambda: "2026-12-07")
+    monkeypatch.setattr(server, "get_daily_report", daily_report)
+    monkeypatch.setattr(server, "log_audit", log_audit)
+    monkeypatch.setattr(server, "require_global_owner", lambda _user: None)
+
+    result = asyncio.run(server.exclude_payment_from_daily_report(
+        "payment-1", user={"_active_company_id": "superiqfoam"},
+    ))
+
+    assert result == {"id": "payment-1", "excluded_from_daily_report": True}
+    assert payment["excluded_from_daily_report"] is True
+    assert audits[0][0][2] == "excluded_from_daily_report"
+
+
+def test_payment_exclusion_rejects_non_superiqfoam_profile(monkeypatch):
+    monkeypatch.setattr(server, "require_global_owner", lambda _user: None)
+    monkeypatch.setattr(server, "today_str", lambda: "2026-12-07")
+
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(server.exclude_payment_from_daily_report(
+            "payment-1", user={"_active_company_id": "iqfoam-manufactoring"},
+        ))
+
+    assert error.value.status_code == 403
+
+
+def test_payment_exclusion_rejects_a_payment_from_another_day(monkeypatch):
+    class Payments:
+        async def find_one(self, _query, _projection=None):
+            return {"id": "payment-1", "date": "2026-12-06"}
+
+    class Database:
+        payments = Payments()
+
+    monkeypatch.setattr(server, "db", Database())
+    monkeypatch.setattr(server, "require_global_owner", lambda _user: None)
+    monkeypatch.setattr(server, "today_str", lambda: "2026-12-07")
+
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(server.exclude_payment_from_daily_report(
+            "payment-1", user={"_active_company_id": "superiqfoam"},
+        ))
+
+    assert error.value.status_code == 409
 
 
 def test_combined_payment_summary_counts_archived_and_orphan_payments_once(monkeypatch):
