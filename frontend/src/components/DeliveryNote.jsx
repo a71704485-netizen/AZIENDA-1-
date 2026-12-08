@@ -28,6 +28,7 @@ export const DeliveryNote = forwardRef(function DeliveryNote({ order, signature 
   const prod = (c) => (ur ? UR_PRODUCTS[c] || c : c);
   const companyName = companyDisplayName(settings.company_name || COMPANY.name);
   const isSuperIqFoam = /super/i.test(companyName) && /iq\s*[- ]?foam/i.test(companyName);
+  const isIqFoamManufacturing = /manufactur|manufactor/i.test(companyName);
   const companyAddress = settings.address || (isSuperIqFoam ? COMPANY.address.join(", ") : "");
   const companyTelephone = settings.telephone || (isSuperIqFoam ? COMPANY.phones : "");
   const cell = "border border-slate-800 px-3 py-3";
@@ -106,6 +107,23 @@ export const DeliveryNote = forwardRef(function DeliveryNote({ order, signature 
         <p className="mt-1">{t.sign}</p>
         {signature?.confirmed_at && <p className="mt-1 text-xs">{t.signedAt}: {new Date(signature.confirmed_at).toLocaleString()}</p>}
       </div>
+      {isIqFoamManufacturing && <div
+        dir="ltr"
+        className="mt-8 grid grid-cols-2 gap-10 text-slate-700"
+        style={{ breakInside: "avoid", pageBreakInside: "avoid" }}
+        data-testid="manufacturing-delivery-note-signatures"
+      >
+        <div>
+          <div className="h-10 border-b border-slate-500" />
+          <p className="mt-1 text-[9px] font-medium">NAME &amp; SIGNATURE</p>
+          <p className="text-[9px]">DISPATCHED BY (IQFOAM MANUFACTURING)</p>
+        </div>
+        <div>
+          <div className="h-10 border-b border-slate-500" />
+          <p className="mt-1 text-[9px] font-medium">NAME &amp; SIGNATURE</p>
+          <p className="text-[9px]">RECEIVED BY: {order.customer_name || "CUSTOMER"}</p>
+        </div>
+      </div>}
     </div>
   );
 });

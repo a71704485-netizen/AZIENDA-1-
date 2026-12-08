@@ -38,6 +38,7 @@ export const InvoiceDocument = forwardRef(function InvoiceDocument({
   const shipTo = inv.destination || customer.city || customer.address || "";
   const companyName = companyDisplayName(settings.company_name || COMPANY.name);
   const isSuperIqFoam = /super/i.test(companyName) && /iq\s*[- ]?foam/i.test(companyName);
+  const isIqFoamManufacturing = /manufactur|manufactor/i.test(companyName);
   const companyAddress = settings.address || (isSuperIqFoam ? COMPANY.address.join(", ") : "");
   const companyTelephone = settings.telephone || (isSuperIqFoam ? COMPANY.phones : "");
   const customColumns = Array.isArray(activePrintTemplate?.columns) && activePrintTemplate.columns.length > 0
@@ -233,6 +234,22 @@ export const InvoiceDocument = forwardRef(function InvoiceDocument({
         <p className="border-b border-slate-400" />
       </div>}
       {activePrintTemplate?.footer_text && <p className="mt-3 whitespace-pre-line text-xs" style={{ textAlign: activePrintTemplate.alignment || "left" }}>{activePrintTemplate.footer_text}</p>}
+      {isIqFoamManufacturing && documentLabel === "INVOICE" && <div
+        className="mt-8 grid grid-cols-2 gap-10 text-slate-700"
+        style={{ breakInside: "avoid", pageBreakInside: "avoid" }}
+        data-testid="manufacturing-invoice-signatures"
+      >
+        <div>
+          <div className="h-10 border-b border-slate-500" />
+          <p className="mt-1 text-[9px] font-medium">NAME &amp; SIGNATURE</p>
+          <p className="text-[9px]">DISPATCHED BY (IQFOAM MANUFACTURING)</p>
+        </div>
+        <div>
+          <div className="h-10 border-b border-slate-500" />
+          <p className="mt-1 text-[9px] font-medium">NAME &amp; SIGNATURE</p>
+          <p className="text-[9px]">RECEIVED BY: {inv.customer_name || "CUSTOMER"}</p>
+        </div>
+      </div>}
     </div>
   );
 });

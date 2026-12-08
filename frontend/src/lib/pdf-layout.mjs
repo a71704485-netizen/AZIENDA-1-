@@ -1,5 +1,11 @@
 export const PDF_SNAPSHOT_WIDTH_PX = 794;
 
+export function getPrintPageScale(contentHeightPx, pageHeightMm = 297, safetyMarginMm = 2) {
+  if (!Number.isFinite(contentHeightPx) || contentHeightPx <= 0) return 1;
+  const usableHeightPx = Math.max(1, pageHeightMm - safetyMarginMm) * 96 / 25.4;
+  return Math.min(1, usableHeightPx / contentHeightPx);
+}
+
 export function getPdfImageLayout(canvasWidth, canvasHeight, pageWidth = 210, pageHeight = 297) {
   const renderedHeight = (canvasHeight * pageWidth) / canvasWidth;
   if (renderedHeight <= pageHeight * 1.03) {

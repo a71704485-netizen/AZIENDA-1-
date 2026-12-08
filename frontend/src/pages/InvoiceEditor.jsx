@@ -1479,12 +1479,71 @@ export default function InvoiceEditor({ express = false }) {
       size: item.size || "",
     })),
   };
-  const downloadDeliveryNote = () => runPdfDownload(
-    deliveryNoteRef.current,
-    `${documentFilename("Delivery-note", inv.customer_name || "Customer", inv.number || "Draft")}.pdf`,
-    "Delivery note PDF downloaded",
-    "Could not generate the delivery note PDF",
-  );
+  const downloadDeliveryNote = async () => {
+    if (pdfBusyRef.current) return;
+    pdfBusyRef.current = true;
+    setPdfBusy(true);
+    try {
+      if (user?.company_id === "iqfoam-manufactoring" && !isQuotation) {
+        const selectedOrderId = selectedDeliveryNote.startsWith("delivery-note:")
+          ? selectedDeliveryNote.slice("delivery-note:".length)
+          : "";
+        if (!selectedOrderId) {
+          const orders = await api.getUncached("/orders");
+          const existingOrder = id
+            ? orders.find((order) => order.invoice_id === id
+              && !order.archived
+              && order.status !== "Cancelled")
+            : null;
+          if (!existingOrder) {
+            const items = invoiceDeliveryNote.items.map((item) => ({
+              qty: Number(item.qty) || 0,
+              category: item.category || "",
+              size: item.size || "",
+              description: item.description || "",
+            }));
+            const order = await api.post("/orders", {
+              customer_id: inv.customer_id || "",
+              customer_name: String(inv.customer_name || "").trim(),
+              customer_address: custObj.address || "",
+              customer_phone: custObj.phone || "",
+              customer_email: custObj.email || "",
+              invoice_id: id || "",
+              invoice_number: inv.number || "",
+              destination: invoiceDeliveryNote.destination,
+              products: items.map((item) => `${item.qty} x ${[
+                item.category, item.size, item.description,
+              ].filter(Boolean).join(" ")}`).join("\n"),
+              items,
+              priority: "Normal",
+              status: "To Send",
+              expected_ship_date: inv.date,
+              vehicle_id: "",
+              notes: inv.notes || "",
+            });
+            if (!id) {
+              setDeliveryNotes((current) => [
+                order,
+                ...current.filter((note) => note.id !== order.id),
+              ]);
+              setSelectedDeliveryNote(`delivery-note:${order.id}`);
+            }
+            window.dispatchEvent(new Event("erp:data-changed"));
+          }
+        }
+      }
+      await elementToPdf(
+        deliveryNoteRef.current,
+        `${documentFilename("Delivery-note", inv.customer_name || "Customer", inv.number || "Draft")}.pdf`,
+      );
+      toast.success("Delivery note PDF downloaded");
+    } catch (error) {
+      toast.error(`Could not download the delivery note: ${apiError(error)}`);
+    } finally {
+      pdfBusyRef.current = false;
+      setPdfBusy(false);
+    }
+  };
   const createAndDownload = async () => {
     if (id) return downloadPDF();
     await downloadPDF();

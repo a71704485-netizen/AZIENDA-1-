@@ -1,4 +1,4 @@
-import { buildPdfSnapshotLayout, getPdfImageLayout } from "./pdf-layout.mjs";
+import { buildPdfSnapshotLayout, getPdfImageLayout, getPrintPageScale } from "./pdf-layout.mjs";
 
 export async function elementToPdf(el, filename = "document.pdf") {
   if (!el) throw new Error("PDF target is not ready yet.");
@@ -150,46 +150,81 @@ export async function elementsToPdf(elements, filename = "invoices.pdf") {
   pdf.save(filename);
 }
 
-export function printElement(el, title) {
-  const w = window.open("", "_blank");
-  if (!w) return false;
-  w.document.write(`<html><head><title>${title}</title>${document.head.innerHTML}<style>
-    @page{size:A4 portrait;margin:0}
-    html,body{margin:0!important;padding:0!important;width:210mm;background:#fff!important}
-    [data-testid="invoice-document"],[data-testid="delivery-note"]{width:210mm!important;max-width:210mm!important;margin:0!important;box-sizing:border-box!important}
-    [data-testid="delivery-note"]{min-height:296mm!important;height:auto!important}
-    .no-print{display:none!important}
-  </style></head><body>${el.outerHTML}</body></html>`);
-  w.document.close();
-  setTimeout(() => { w.focus(); w.print(); }, 600);
-  return true;
-}
-
-export function printElements(elements, title) {
-  const documents = elements.filter(Boolean);
-  if (!documents.length) return false;
-
-  const w = window.open("", "_blank");
-  if (!w) return false;
-
-  const safeTitle = String(title || "Document").replace(/[&<>"']/g, (character) => ({
+function escapeHtml(value) {
+  return String(value || "Document").replace(/[&<>"']/g, (character) => ({
     "&": "&amp;",
     "<": "&lt;",
     ">": "&gt;",
     '"': "&quot;",
     "'": "&#39;",
   })[character]);
+}
 
+function waitForImage(image) {
+  if (image.complete) return Promise.resolve();
+  return new Promise((resolve) => {
+    image.addEventListener("load", resolve, { once: true });
+    image.addEventListener("error", resolve, { once: true });
+  });
+}
+
+async function fitAndPrint(w) {
+  await Promise.all([
+    w.document.fonts?.ready,
+    ...Array.from(w.document.images, waitForImage),
+  ]);
+  await new Promise((resolve) => {
+    w.requestAnimationFrame(() => w.requestAnimationFrame(resolve));
+  });
+
+  const pageHeightPx = (297 - 2) * 96 / 25.4;
+  for (const page of w.document.querySelectorAll(".print-fit-page")) {
+    const content = page.querySelector(".print-fit-content");
+    const documentElement = content.firstElementChild;
+    const height = documentElement.getBoundingClientRect().height;
+    const scale = getPrintPageScale(height);
+    const fittedHeight = Math.min(pageHeightPx, height * scale);
+
+    content.style.position = "absolute";
+    content.style.top = "0";
+    content.style.left = "0";
+    content.style.transform = `scale(${scale})`;
+    page.style.height = `${Math.ceil(fittedHeight)}px`;
+  }
+
+  w.focus();
+  w.print();
+}
+
+function printDocuments(elements, title) {
+  const documents = elements.filter(Boolean);
+  if (!documents.length) return false;
+  const w = window.open("", "_blank");
+  if (!w) return false;
+  const safeTitle = escapeHtml(title);
+  const pageMarkup = documents.map((element) => (
+    `<section class="print-fit-page"><div class="print-fit-content">${element.outerHTML}</div></section>`
+  )).join("");
   w.document.write(`<html><head><title>${safeTitle}</title>${document.head.innerHTML}<style>
     @page{size:A4 portrait;margin:0}
     html,body{margin:0!important;padding:0!important;width:210mm;background:#fff!important}
     [data-testid="invoice-document"],[data-testid="delivery-note"]{width:210mm!important;max-width:210mm!important;margin:0!important;box-sizing:border-box!important}
     [data-testid="delivery-note"]{min-height:296mm!important;height:auto!important}
+    .print-fit-page{position:relative;width:210mm;margin:0;padding:0;break-inside:avoid;page-break-inside:avoid}
+    .print-fit-content{width:210mm;transform-origin:top center}
+    .print-fit-page+.print-fit-page{break-before:page;page-break-before:always}
     .no-print{display:none!important}
-    [data-testid="invoice-document"]+ [data-testid="invoice-document"]{break-before:page;page-break-before:always}
-  </style></head><body>${documents.map((element) => element.outerHTML).join("")}</body></html>`);
+  </style></head><body>${pageMarkup}</body></html>`);
 
   w.document.close();
-  setTimeout(() => { w.focus(); w.print(); }, 600);
+  fitAndPrint(w);
   return true;
+}
+
+export function printElement(el, title) {
+  return printDocuments([el], title);
+}
+
+export function printElements(elements, title) {
+  return printDocuments(elements, title);
 }
