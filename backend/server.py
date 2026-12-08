@@ -12937,6 +12937,7 @@ async def notify_intercompany_company(
             accounts, company_id, all_company_users=all_company_users,
         )
     }
+    notification_errors = []
     for user_id in extra_user_ids:
         account = next((item for item in accounts if item.get("id") == user_id), None)
         if account and (
@@ -12948,29 +12949,34 @@ async def notify_intercompany_company(
         ):
             recipients[user_id] = account
     for recipient_id in recipients:
-        await base_db.notifications.update_one(
-            {
-                "company_id": company_id,
-                "event_key": event_key,
-                "recipient_user_id": recipient_id,
-            },
-            {"$setOnInsert": {
-                "id": new_id(),
-                "company_id": company_id,
-                "recipient_user_id": recipient_id,
-                "type": "intercompany",
-                "event_key": event_key,
-                "title": title,
-                "message": message,
-                "action_path": action_path,
-                "created_at": now_iso(),
-                "read": False,
-                "dismiss_count": 0,
-                "permanently_dismissed": False,
-                "archived": False,
-            }},
-            upsert=True,
-        )
+        try:
+            await base_db.notifications.update_one(
+                {
+                    "company_id": company_id,
+                    "event_key": event_key,
+                    "recipient_user_id": recipient_id,
+                },
+                {"$setOnInsert": {
+                    "id": new_id(),
+                    "company_id": company_id,
+                    "recipient_user_id": recipient_id,
+                    "type": "intercompany",
+                    "event_key": event_key,
+                    "title": title,
+                    "message": message,
+                    "action_path": action_path,
+                    "created_at": now_iso(),
+                    "read": False,
+                    "dismiss_count": 0,
+                    "permanently_dismissed": False,
+                    "archived": False,
+                }},
+                upsert=True,
+            )
+        except PyMongoError as error:
+            notification_errors.append(error)
+    if notification_errors:
+        raise notification_errors[0]
 
 async def intercompany_available_stock(company_db, company_id, stock_ids):
     if not stock_ids:
@@ -14037,11 +14043,11 @@ async def list_received_intercompany_invoices(user=Depends(get_current_user)):
         base_db.intercompany_order_requests.find(
             {"requesting_company_id": company_id, "invoice_sent": True},
             {"_id": 0},
-        ).sort("sent_at", -1).to_list(100),
+        ).sort("sent_at", -1).to_list(None),
         base_db.intercompany_invoice_deliveries.find(
             {"recipient_company_id": company_id},
             {"_id": 0},
-        ).sort("sent_at", -1).to_list(100),
+        ).sort("sent_at", -1).to_list(None),
     )
     received = [{
         "id": f"request:{request['id']}",

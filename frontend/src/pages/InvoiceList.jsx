@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { fmtMoney, fmtDate, fmtDateTime, STATUS_META, documentFilename, today } from "@/lib/format";
 import { Card, Btn, Input, Badge, PageHeader, Empty, Modal } from "@/components/common";
-import { Eye, FileText, Package, Search, Plus, Pencil, Trash2, Download, RotateCcw, Archive, MessageCircle, Link2Off, RefreshCw, LoaderCircle, Printer } from "lucide-react";
+import { Eye, FileText, Package, Search, Plus, Pencil, Trash2, Download, RotateCcw, Archive, MessageCircle, Link2Off, RefreshCw, LoaderCircle, Printer, Send } from "lucide-react";
 import { toast } from "sonner";
 import { api, apiError } from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
@@ -20,6 +20,12 @@ import {
 
 const receivedInvoicesSeenKey = (companyId) => `received-invoices-seen:${companyId || "default"}`;
 const receivedInvoicesNotifiedKey = (companyId) => `received-invoices-notified:${companyId || "default"}`;
+const INTERCOMPANY_COMPANIES = [
+  "superiqfoam",
+  "iqfoam-manufactoring",
+  "iqfoam-whole-sallers",
+  "imraan-plastics",
+];
 const receivedInvoiceItems = (invoice) => (invoice?.items || [])
   .filter((item) => (item.category || item.size || item.description)
     && !(!item.category && !item.size && item.description?.trim().toLowerCase() === "opening balance"))
@@ -62,6 +68,9 @@ export default function InvoiceList({ express = false }) {
   const [receivedGRVExpanded, setReceivedGRVExpanded] = useState(false);
   const [receivedGRVBusy, setReceivedGRVBusy] = useState(false);
   const [receivedInvoicePdfBusy, setReceivedInvoicePdfBusy] = useState(false);
+  const [sendInvoiceRequest, setSendInvoiceRequest] = useState(null);
+  const [sendInvoiceRecipient, setSendInvoiceRecipient] = useState("");
+  const [sendingInvoice, setSendingInvoice] = useState(false);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [q, setQ] = useState(sp.get("q") || "");
@@ -247,6 +256,50 @@ export default function InvoiceList({ express = false }) {
     }
   };
   const markReceivedInvoiceSeen = (receiptId) => markReceivedInvoicesSeen([receiptId]);
+
+  useEffect(() => {
+    if (express) return undefined;
+    const refreshReceivedInvoices = () => {
+      if (document.visibilityState === "visible") {
+        setReceivedReload((current) => current + 1);
+      }
+    };
+    const interval = window.setInterval(refreshReceivedInvoices, 30000);
+    window.addEventListener("focus", refreshReceivedInvoices);
+    document.addEventListener("visibilitychange", refreshReceivedInvoices);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener("focus", refreshReceivedInvoices);
+      document.removeEventListener("visibilitychange", refreshReceivedInvoices);
+    };
+  }, [express]);
+
+  const sendInvoiceToCompany = async () => {
+    if (!sendInvoiceRequest || !sendInvoiceRecipient || sendingInvoice) return;
+    setSendingInvoice(true);
+    try {
+      await api.post("/intercompany/invoices/send", {
+        invoice_id: sendInvoiceRequest.id,
+        recipient_company_id: sendInvoiceRecipient,
+      });
+      toast.success(
+        `Invoice ${sendInvoiceRequest.number || ""} sent to ${companyProfileName(sendInvoiceRecipient)}.`,
+      );
+      setSendInvoiceRequest(null);
+      setSendInvoiceRecipient("");
+    } catch (error) {
+      const detail = error.response?.data?.detail;
+      if (detail?.code === "INVOICE_DELIVERY_NOTIFICATIONS_FAILED") {
+        toast.error(
+          "Invoice delivery was recorded, but notifications could not all be created. Retry sending it to complete the notifications.",
+        );
+      } else {
+        toast.error(`Could not send invoice: ${apiError(error)}`);
+      }
+    } finally {
+      setSendingInvoice(false);
+    }
+  };
 
   const openReceivedInvoice = async (receipt, openGRV = false) => {
     setReceivedInvoiceReceipt(receipt);
@@ -1205,6 +1258,20 @@ export default function InvoiceList({ express = false }) {
                       <button onClick={(e) => downloadInvoicePdf(e, i)} disabled={!!pdfBusyId} data-testid={`pdf-invoice-row-${i.id}`} title="Download PDF" aria-label={`Download ${documentLabel} ${i.number || (showQuotations ? "quotation" : "draft")} PDF`} className="inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 hover:border-primary hover:text-primary transition-colors disabled:opacity-50">
                         <Download size={12} />
                       </button>
+                      {!showQuotations && i.status !== "draft" && i.status !== "void" && <button
+                        type="button"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          setSendInvoiceRequest(i);
+                          setSendInvoiceRecipient("");
+                        }}
+                        data-testid={`send-invoice-to-company-${i.id}`}
+                        title="Send invoice to another company"
+                        aria-label={`Send invoice ${i.number || ""} to another company`}
+                        className="ml-2 inline-flex items-center justify-center rounded-lg border border-blue-200 bg-white p-1.5 text-blue-700 hover:bg-blue-50 transition-colors"
+                      >
+                        <Send size={12} />
+                      </button>}
                       {i.status !== "draft" && i.status !== "void" && <button
                         onClick={(e) => sendInvoiceViaWhatsApp(e, i)}
                         data-testid={`whatsapp-invoice-row-${i.id}`}
@@ -1461,6 +1528,60 @@ export default function InvoiceList({ express = false }) {
           {viewInvoice.notes && <div><h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500">Notes</h4><p className="mt-1 whitespace-pre-wrap text-slate-800">{viewInvoice.notes}</p></div>}
           {viewInvoice.audit?.length > 0 && <p className="text-xs text-slate-500">Last updated: {fmtDateTime(viewInvoice.audit[viewInvoice.audit.length - 1].at)}</p>}
         </div>}
+      </Modal>
+
+      <Modal
+        open={!!sendInvoiceRequest}
+        onClose={() => {
+          if (sendingInvoice) return;
+          setSendInvoiceRequest(null);
+          setSendInvoiceRecipient("");
+        }}
+        title={`Send Invoice ${sendInvoiceRequest?.number || ""} to another company`}
+      >
+        <div className="space-y-4">
+          <label className="block space-y-1.5 text-sm font-medium text-slate-700">
+            Recipient company
+            <select
+              value={sendInvoiceRecipient}
+              onChange={(event) => setSendInvoiceRecipient(event.target.value)}
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm"
+              data-testid="send-invoice-recipient"
+            >
+              <option value="">Choose a company</option>
+              {INTERCOMPANY_COMPANIES
+                .filter((companyId) => companyId !== user?.company_id)
+                .map((companyId) => (
+                  <option key={companyId} value={companyId}>
+                    {companyProfileName(companyId)}
+                  </option>
+                ))}
+            </select>
+          </label>
+          <p className="text-sm text-slate-500">
+            All active users assigned to the recipient profile will receive a notification.
+          </p>
+          <div className="flex justify-end gap-2">
+            <Btn
+              type="button"
+              variant="outline"
+              onClick={() => {
+                setSendInvoiceRequest(null);
+                setSendInvoiceRecipient("");
+              }}
+              disabled={sendingInvoice}
+            >Cancel</Btn>
+            <Btn
+              type="button"
+              onClick={sendInvoiceToCompany}
+              disabled={!sendInvoiceRecipient || sendingInvoice}
+              data-testid="confirm-send-invoice-to-company"
+            >
+              {sendingInvoice ? <LoaderCircle size={15} className="animate-spin" /> : <Send size={15} />}
+              {sendingInvoice ? "Sending..." : "Send invoice"}
+            </Btn>
+          </div>
+        </div>
       </Modal>
 
       <Modal

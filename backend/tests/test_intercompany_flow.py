@@ -340,6 +340,42 @@ def test_invoice_notifications_are_created_for_every_assigned_recipient(monkeypa
     } == {"company-user", "company-worker"}
 
 
+def test_invoice_notifications_continue_after_one_recipient_write_fails(monkeypatch):
+    class FailFirstRecipientCollection(UpsertCollection):
+        async def update_one(self, query, update, **kwargs):
+            if query["recipient_user_id"] == "first-user":
+                raise server.PyMongoError("temporary notification write failure")
+            return await super().update_one(query, update, **kwargs)
+
+    notifications = FailFirstRecipientCollection()
+    monkeypatch.setattr(
+        server,
+        "base_db",
+        Database(
+            users=Collection([
+                {"id": "first-user", "company_roles": {"iqfoam-manufactoring": "user"}},
+                {"id": "second-user", "company_roles": {"iqfoam-manufactoring": "worker"}},
+            ]),
+            notifications=notifications,
+        ),
+    )
+
+    with pytest.raises(server.PyMongoError):
+        asyncio.run(server.notify_intercompany_company(
+            "iqfoam-manufactoring",
+            "invoice-delivery-event",
+            "Invoice received",
+            "A direct invoice was received.",
+            "/invoices?section=receiving",
+            all_company_users=True,
+        ))
+
+    assert {
+        notification["recipient_user_id"]
+        for notification in notifications.documents
+    } == {"second-user"}
+
+
 def test_acceptance_rejects_unreviewed_or_insufficient_stock_without_mutation(monkeypatch):
     request = {
         "id": "ICR-2",
@@ -1115,6 +1151,39 @@ def test_direct_intercompany_invoice_appears_in_recipient_receiving_invoices(mon
             "invoice_total": 75,
             "sent_at": "2026-11-18T08:00:00+00:00",
         }]
+    finally:
+        server.active_company_id.reset(token)
+
+
+def test_received_intercompany_invoice_list_includes_more_than_100_deliveries(monkeypatch):
+    deliveries = [{
+        "id": f"delivery-{index}",
+        "sender_company_id": "superiqfoam",
+        "recipient_company_id": "iqfoam-whole-sallers",
+        "invoice_id": f"invoice-{index}",
+        "sent_at": f"{index:03d}",
+    } for index in range(101)]
+    invoices = [{
+        "id": f"invoice-{index}",
+        "number": f"INV-{index}",
+        "total": index,
+    } for index in range(101)]
+    shared_db = Database(
+        intercompany_order_requests=Collection(),
+        intercompany_invoice_deliveries=Collection(deliveries),
+    )
+    sender_db = Database(invoices=Collection(invoices))
+    monkeypatch.setattr(server, "base_db", shared_db)
+    monkeypatch.setattr(server, "tenant_database", lambda *_args: sender_db)
+    token = server.active_company_id.set("iqfoam-whole-sallers")
+    try:
+        receipts = asyncio.run(server.list_received_intercompany_invoices(
+            {"id": "recipient-admin", "role": "owner"},
+        ))
+        assert len(receipts) == 101
+        assert {receipt["invoice_id"] for receipt in receipts} == {
+            f"invoice-{index}" for index in range(101)
+        }
     finally:
         server.active_company_id.reset(token)
 
