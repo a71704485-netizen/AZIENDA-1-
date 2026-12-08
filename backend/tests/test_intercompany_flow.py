@@ -276,6 +276,69 @@ def test_intercompany_notifications_reach_admins_authorized_for_the_supplier_com
         "manufacturing-admin", "wholesaler-admin",
     }
 
+def test_invoice_notifications_reach_every_active_user_assigned_to_recipient_company():
+    accounts = [
+        {"id": "company-admin", "company_roles": {"iqfoam-manufactoring": "admin"}},
+        {"id": "company-user", "company_roles": {"iqfoam-manufactoring": "user"}},
+        {
+            "id": "company-worker",
+            "company_roles": {"iqfoam-manufactoring": "user"},
+            "is_worker": True,
+        },
+        {
+            "id": "company-auditor",
+            "company_roles": {"iqfoam-manufactoring": "auditor"},
+        },
+        {"id": "global-owner", "role": "owner", "company_roles": {}},
+        {"id": "other-company-user", "company_roles": {"superiqfoam": "user"}},
+        {
+            "id": "inactive-user",
+            "company_roles": {"iqfoam-manufactoring": "user"},
+            "active": False,
+        },
+        {"id": "unassigned-user", "role": "user", "company_roles": {}},
+    ]
+
+    recipients = server.intercompany_notification_recipients(
+        accounts, "iqfoam-manufactoring", all_company_users=True,
+    )
+
+    assert {account["id"] for account in recipients} == {
+        "company-admin", "company-user", "company-worker", "company-auditor",
+        "global-owner",
+    }
+
+def test_invoice_notifications_are_created_for_every_assigned_recipient(monkeypatch):
+    accounts = [
+        {"id": "company-user", "company_roles": {"iqfoam-manufactoring": "user"}},
+        {
+            "id": "company-worker",
+            "company_roles": {"iqfoam-manufactoring": "user"},
+            "is_worker": True,
+        },
+        {"id": "other-company-user", "company_roles": {"superiqfoam": "user"}},
+    ]
+    notifications = UpsertCollection()
+    monkeypatch.setattr(
+        server,
+        "base_db",
+        Database(users=Collection(accounts), notifications=notifications),
+    )
+
+    asyncio.run(server.notify_intercompany_company(
+        "iqfoam-manufactoring",
+        "invoice-delivery-event",
+        "Invoice received",
+        "A direct invoice was received.",
+        "/invoices?section=receiving",
+        all_company_users=True,
+    ))
+
+    assert {
+        notification["recipient_user_id"]
+        for notification in notifications.documents
+    } == {"company-user", "company-worker"}
+
 
 def test_acceptance_rejects_unreviewed_or_insufficient_stock_without_mutation(monkeypatch):
     request = {
@@ -870,7 +933,29 @@ def test_sent_intercompany_invoice_does_not_resolve_invoice_linked_to_another_re
         server.active_company_id.reset(token)
 
 
-def test_direct_intercompany_invoice_send_is_idempotent_and_received_by_recipient(monkeypatch):
+@pytest.mark.parametrize(
+    "user",
+    [
+        {"id": "sender-owner", "role": "owner"},
+        {"id": "sender-admin", "company_roles": {"superiqfoam": "admin"}},
+        {"id": "sender-user", "company_roles": {"superiqfoam": "user"}},
+        {
+            "id": "sender-worker",
+            "is_worker": True,
+            "_active_company_id": "superiqfoam",
+            "company_roles": {"superiqfoam": "user"},
+            "worker_allowed_sections": [],
+        },
+        {
+            "id": "sender-other-role",
+            "company_roles": {"superiqfoam": "invoice_dispatcher"},
+        },
+    ],
+    ids=["owner", "admin", "user", "worker", "other-role"],
+)
+def test_direct_intercompany_invoice_send_is_idempotent_and_received_by_recipient(
+    monkeypatch, user,
+):
     invoice = {
         "id": "invoice-direct",
         "number": "INV-DIRECT",
@@ -886,7 +971,6 @@ def test_direct_intercompany_invoice_send_is_idempotent_and_received_by_recipien
     monkeypatch.setattr(server, "base_db", shared_db)
     monkeypatch.setattr(server, "tenant_database", lambda _client, _base, company_id: sender_db)
     monkeypatch.setattr(server, "notify_intercompany_company", lambda *_args, **_kwargs: asyncio.sleep(0))
-    user = {"id": "sender-admin", "role": "owner"}
     token = server.active_company_id.set("superiqfoam")
     try:
         body = server.IntercompanyInvoiceSendIn(
@@ -899,6 +983,81 @@ def test_direct_intercompany_invoice_send_is_idempotent_and_received_by_recipien
         assert second["id"] == first["id"]
         assert len(deliveries.documents) == 1
         assert deliveries.documents[0]["recipient_company_id"] == "iqfoam-whole-sallers"
+    finally:
+        server.active_company_id.reset(token)
+
+def test_workers_can_use_direct_invoice_routes_without_intercompany_section():
+    worker = {
+        "is_worker": True,
+        "_active_role": "user",
+        "worker_allowed_sections": [],
+    }
+    for method, path in (
+        ("POST", "/api/intercompany/invoices/send"),
+        ("GET", "/api/intercompany/invoices/received"),
+        ("GET", "/api/intercompany/invoices/received/direct:delivery-id"),
+    ):
+        request = SimpleNamespace(
+            url=SimpleNamespace(path=path),
+            method=method,
+        )
+        server.enforce_worker_api_access(request, worker)
+
+def test_invoice_delivery_access_is_limited_to_the_active_company_for_workers():
+    company_id = "iqfoam-manufactoring"
+    worker = {
+        "id": "worker-1",
+        "is_worker": True,
+        "_active_company_id": company_id,
+        "company_roles": {company_id: "user"},
+        "worker_allowed_sections": [],
+    }
+    token = server.active_company_id.set(company_id)
+    try:
+        server.require_intercompany_company_access(
+            worker, company_id, invoice_access=True,
+        )
+        with pytest.raises(HTTPException) as error:
+            server.require_intercompany_company_access(
+                worker, "superiqfoam", invoice_access=True,
+            )
+        assert error.value.status_code == 403
+    finally:
+        server.active_company_id.reset(token)
+
+def test_invoice_delivery_reports_notification_failure_without_hiding_saved_delivery(
+    monkeypatch,
+):
+    delivery = UpsertCollection()
+    shared_db = Database(
+        intercompany_order_requests=Collection(),
+        intercompany_invoice_deliveries=delivery,
+    )
+    sender_db = Database(invoices=Collection([{
+        "id": "invoice-notify-failure",
+        "number": "INV-NOTIFY-FAILURE",
+        "status": "issued",
+    }]))
+    monkeypatch.setattr(server, "base_db", shared_db)
+    monkeypatch.setattr(server, "tenant_database", lambda *_args: sender_db)
+
+    async def fail_notifications(*_args, **_kwargs):
+        raise server.PyMongoError("temporary notification write failure")
+
+    monkeypatch.setattr(server, "notify_intercompany_company", fail_notifications)
+    token = server.active_company_id.set("superiqfoam")
+    try:
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(server.send_intercompany_invoice(
+                server.IntercompanyInvoiceSendIn(
+                    invoice_id="invoice-notify-failure",
+                    recipient_company_id="iqfoam-whole-sallers",
+                ),
+                {"id": "sender-owner", "role": "owner"},
+            ))
+        assert error.value.status_code == 503
+        assert error.value.detail["delivery_recorded"] is True
+        assert len(delivery.documents) == 1
     finally:
         server.active_company_id.reset(token)
 

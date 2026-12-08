@@ -39,6 +39,7 @@ const invoiceStatusMeta = (invoice, currentDate) => invoice?.document_type === "
 
 export default function InvoiceList({ express = false }) {
   const { user } = useAuth();
+  const [sp, setSp] = useSearchParams();
   const isInvoiceOwner = user?.is_owner || user?.is_company_owner || user?.role === "owner";
   const canAccessInvoiceArchive = Boolean(isInvoiceOwner);
   const canManageInvoices = user?.is_admin || user?.role === "admin" || user?.is_owner
@@ -47,7 +48,8 @@ export default function InvoiceList({ express = false }) {
   const priceZonesEnabled = usesPriceZones(user?.company_id);
   const freeformInvoiceItems = usesFreeformInvoiceItems(user?.company_id);
   const [list, setList] = useState([]);
-  const [section, setSection] = useState("invoices");
+  const [section, setSection] = useState(() =>
+    sp.get("section") === "receiving" ? "receiving" : "invoices");
   const [receivedInvoices, setReceivedInvoices] = useState([]);
   const [receivedLoading, setReceivedLoading] = useState(false);
   const [receivedReload, setReceivedReload] = useState(0);
@@ -62,7 +64,6 @@ export default function InvoiceList({ express = false }) {
   const [receivedInvoicePdfBusy, setReceivedInvoicePdfBusy] = useState(false);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
-  const [sp, setSp] = useSearchParams();
   const [q, setQ] = useState(sp.get("q") || "");
   const [debouncedQ, setDebouncedQ] = useState(sp.get("q") || "");
   const [status, setStatus] = useState("all");
@@ -119,6 +120,23 @@ export default function InvoiceList({ express = false }) {
   const listPath = express ? "/express-invoices" : "/invoices";
   const documentLabel = showQuotations ? "quotation" : "invoice";
   const documentLabelPlural = showQuotations ? "quotations" : "invoices";
+  const selectSection = (nextSection) => {
+    setSection(nextSection);
+    setSp((current) => {
+      const next = new URLSearchParams(current);
+      if (nextSection === "receiving") next.set("section", "receiving");
+      else next.delete("section");
+      return next;
+    }, { replace: true });
+  };
+  useEffect(() => {
+    const requestedSection = sp.get("section") === "receiving" ? "receiving" : "invoices";
+    if (requestedSection === section) return;
+    setSection(requestedSection);
+    if (requestedSection === "receiving") {
+      setReceivedReload((current) => current + 1);
+    }
+  }, [section, sp]);
   const requestExpiredQuotationConfirmations = (invoices, onProceed, onCancel = () => {}) => {
     const expired = invoices.filter((invoice) => invoice.document_type === "quotation"
       && quotationAvailabilityStatus(invoice.due_date, invoice.date, today()) === "expired");
@@ -976,7 +994,7 @@ export default function InvoiceList({ express = false }) {
           role="tab"
           aria-selected={section === "invoices"}
           onClick={() => {
-            setSection("invoices");
+            selectSection("invoices");
             setReceivedReload((current) => current + 1);
           }}
           className={`border-b-2 px-3 py-2 text-sm font-semibold ${section === "invoices" ? "border-primary text-primary" : "border-transparent text-slate-500"}`}
@@ -987,7 +1005,7 @@ export default function InvoiceList({ express = false }) {
           role="tab"
           aria-selected={section === "receiving"}
           onClick={() => {
-            setSection("receiving");
+            selectSection("receiving");
             setReceivedReload((current) => current + 1);
             setNewReceivedInvoiceIds([]);
             markReceivedInvoicesSeen(receivedInvoices.map((receipt) => receipt.id));

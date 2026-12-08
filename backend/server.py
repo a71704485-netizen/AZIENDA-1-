@@ -23,7 +23,7 @@ import uuid, logging, jwt, bcrypt, math, asyncio
 import base64, hashlib, secrets
 from cryptography.fernet import Fernet, InvalidToken
 from pymongo import IndexModel, ReturnDocument
-from pymongo.errors import BulkWriteError, DuplicateKeyError, OperationFailure
+from pymongo.errors import BulkWriteError, DuplicateKeyError, OperationFailure, PyMongoError
 
 import seed_data
 from production_recipes import PREDEFINED_BLOCK_RECIPES
@@ -552,6 +552,7 @@ def enforce_superiqfoam_read_only(request, user):
             "/api/auth/switch-company",
             "/api/auth/logout",
             "/api/auth/device",
+            "/api/intercompany/invoices/send",
         }
         and not request.url.path.startswith(GOOGLE_SHEETS_API_PREFIX)
         and not request.url.path.startswith(("/api/notifications/", "/api/assistant/sessions"))
@@ -669,6 +670,8 @@ def enforce_worker_api_access(request, user):
         return
     path = request.url.path.removeprefix("/api/").strip("/")
     method = request.method.upper()
+    if intercompany_invoice_worker_route(path, method):
+        return
     allowed = set(user.get("worker_allowed_sections") or [])
     write_permission = worker_write_permission(user, request.url.path, method)
     if write_permission and write_permission[2] == "deny":
@@ -832,6 +835,22 @@ def enforce_worker_api_access(request, user):
         return
     raise HTTPException(403, "This worker account cannot access this section")
 
+def intercompany_invoice_worker_route(path, method):
+    normalized_path = path.removeprefix("/api/").strip("/")
+    normalized_method = method.upper()
+    return (
+        (normalized_path == "intercompany/invoices/send" and normalized_method == "POST")
+        or (
+            normalized_method == "GET"
+            and (
+                normalized_path == "intercompany/invoices/received"
+                or bool(re.fullmatch(
+                    r"intercompany/invoices/received/[^/]+", normalized_path,
+                ))
+            )
+        )
+    )
+
 def is_delegated_company_owner(user):
     return (
         user.get("role") != "owner"
@@ -876,6 +895,11 @@ def is_supervisor_password_endpoint(path):
 
 async def require_supervisor_for_company_write(request, user):
     if request.url.path.startswith(GOOGLE_SHEETS_API_PREFIX):
+        return
+    if (
+        request.method.upper() == "POST"
+        and request.url.path == "/api/intercompany/invoices/send"
+    ):
         return
     if request.method in ("GET", "HEAD", "OPTIONS") or user.get("role") == "owner" \
             or is_supervisor_password_endpoint(request.url.path):
@@ -12870,9 +12894,18 @@ class IntercompanyInvoiceSendIn(BaseModel):
     invoice_id: str = Field(min_length=1, max_length=100)
     recipient_company_id: str = Field(min_length=1, max_length=100)
 
-def require_intercompany_company_access(user, company_id, *, administrator=False):
+def require_intercompany_company_access(
+    user, company_id, *, administrator=False, invoice_access=False,
+):
     if company_id not in {profile["id"] for profile in COMPANY_PROFILES}:
         raise HTTPException(404, "Company not found")
+    if invoice_access:
+        if company_role(user, company_id) is None or (
+            user.get("is_worker")
+            and company_id != user.get("_active_company_id")
+        ):
+            raise HTTPException(403, "You are not assigned to this company")
+        return
     if worker_restrictions_apply(user):
         if company_id != user.get("_active_company_id") or not {"orders", "invoices"}.intersection(
             user.get("worker_allowed_sections") or []
@@ -12887,18 +12920,32 @@ def require_intercompany_company_access(user, company_id, *, administrator=False
     if administrator and role not in ("owner", "admin"):
         raise HTTPException(403, "Company administrator access required")
 
-async def notify_intercompany_company(company_id, event_key, title, message, action_path, extra_user_ids=()):
+async def notify_intercompany_company(
+    company_id, event_key, title, message, action_path, extra_user_ids=(),
+    all_company_users=False,
+):
     accounts = await base_db.users.find(
         {"active": {"$ne": False}},
-        {"_id": 0, "id": 1, "email": 1, "role": 1, "company_roles": 1, "is_worker": 1},
+        {
+            "_id": 0, "id": 1, "email": 1, "role": 1, "company_roles": 1,
+            "is_worker": 1, "active": 1,
+        },
     ).to_list(None)
     recipients = {
         account["id"]: account
-        for account in intercompany_notification_recipients(accounts, company_id)
+        for account in intercompany_notification_recipients(
+            accounts, company_id, all_company_users=all_company_users,
+        )
     }
     for user_id in extra_user_ids:
         account = next((item for item in accounts if item.get("id") == user_id), None)
-        if account:
+        if account and (
+            not all_company_users
+            or (
+                account.get("active", True) is not False
+                and company_role(account, company_id) is not None
+            )
+        ):
             recipients[user_id] = account
     for recipient_id in recipients:
         await base_db.notifications.update_one(
@@ -13015,7 +13062,15 @@ def public_intercompany_request(request, company_id):
             result.pop(key, None)
     return result
 
-def intercompany_notification_recipients(accounts, company_id):
+def intercompany_notification_recipients(
+    accounts, company_id, *, all_company_users=False,
+):
+    if all_company_users:
+        return [
+            account for account in accounts
+            if account.get("active", True) is not False
+            and company_role(account, company_id) is not None
+        ]
     return [
         account for account in accounts
         if account.get("active", True) is not False
@@ -13784,8 +13839,9 @@ async def create_intercompany_invoice(
             f"intercompany:{request_id}:invoice-sent",
             "Intercompany Invoice Sent",
             f"Invoice {invoice.get('number') or '—'} for request {request_id} is available.",
-            f"/intercompany?requestId={request_id}",
+            "/invoices?section=receiving",
             extra_user_ids=(request["created_by"],),
+            all_company_users=True,
         )
     return {
         "invoice": invoice,
@@ -13795,8 +13851,11 @@ async def create_intercompany_invoice(
 
 @api.get("/intercompany/requests/{request_id}/invoice")
 async def get_intercompany_request_invoice(request_id: str, user=Depends(get_current_user)):
+    return await intercompany_request_invoice_details(request_id, user)
+
+async def intercompany_request_invoice_details(request_id, user, *, invoice_access=False):
     company_id = active_company_id.get()
-    require_intercompany_company_access(user, company_id)
+    require_intercompany_company_access(user, company_id, invoice_access=invoice_access)
     request = await base_db.intercompany_order_requests.find_one(
         {
             "id": request_id,
@@ -13900,7 +13959,7 @@ async def send_intercompany_invoice(
     user=Depends(get_current_user),
 ):
     company_id = active_company_id.get()
-    require_intercompany_company_access(user, company_id)
+    require_intercompany_company_access(user, company_id, invoice_access=True)
     if body.recipient_company_id == company_id:
         raise HTTPException(400, "Choose a different company to receive this invoice")
     if body.recipient_company_id not in {profile["id"] for profile in COMPANY_PROFILES}:
@@ -13936,13 +13995,31 @@ async def send_intercompany_invoice(
         }, "$setOnInsert": {"id": delivery_id, "created_at": sent_at}},
         upsert=True,
     )
-    await notify_intercompany_company(
-        body.recipient_company_id,
-        f"intercompany-invoice:{delivery_id}",
-        "Intercompany Invoice Received",
-        f"Invoice {invoice.get('number') or '—'} was sent by {company_id}.",
-        "/intercompany",
-    )
+    try:
+        await notify_intercompany_company(
+            body.recipient_company_id,
+            f"intercompany-invoice:{delivery_id}",
+            "Intercompany Invoice Received",
+            f"Invoice {invoice.get('number') or '—'} was sent by {company_id}.",
+            "/invoices?section=receiving",
+            all_company_users=True,
+        )
+    except PyMongoError as error:
+        logging.exception(
+            "Invoice delivery %s was saved, but recipient notifications failed",
+            delivery_id,
+        )
+        raise HTTPException(
+            503,
+            detail={
+                "code": "INVOICE_DELIVERY_NOTIFICATIONS_FAILED",
+                "message": (
+                    "Invoice delivery was recorded, but recipient notifications could not "
+                    "all be created. Retry sending the invoice to retry notifications."
+                ),
+                "delivery_recorded": True,
+            },
+        ) from error
     return {
         "id": delivery_id,
         "invoice_id": body.invoice_id,
@@ -13955,7 +14032,7 @@ async def send_intercompany_invoice(
 @api.get("/intercompany/invoices/received")
 async def list_received_intercompany_invoices(user=Depends(get_current_user)):
     company_id = active_company_id.get()
-    require_intercompany_company_access(user, company_id)
+    require_intercompany_company_access(user, company_id, invoice_access=True)
     request_invoices, direct_deliveries = await asyncio.gather(
         base_db.intercompany_order_requests.find(
             {"requesting_company_id": company_id, "invoice_sent": True},
@@ -14021,7 +14098,7 @@ async def list_received_intercompany_invoices(user=Depends(get_current_user)):
 @api.get("/intercompany/invoices/received/{receipt_id}")
 async def get_received_intercompany_invoice(receipt_id: str, user=Depends(get_current_user)):
     company_id = active_company_id.get()
-    require_intercompany_company_access(user, company_id)
+    require_intercompany_company_access(user, company_id, invoice_access=True)
     receipt_type, separator, identifier = receipt_id.partition(":")
     if not separator or not identifier:
         raise HTTPException(404, "Received intercompany invoice not found")
@@ -14036,7 +14113,9 @@ async def get_received_intercompany_invoice(receipt_id: str, user=Depends(get_cu
         )
         if not request or not request.get("invoice_id"):
             raise HTTPException(404, "Received intercompany invoice not found")
-        details = await get_intercompany_request_invoice(identifier, user)
+        details = await intercompany_request_invoice_details(
+            identifier, user, invoice_access=True,
+        )
         return {
             "source": "request",
             "requesting_company_id": company_id,

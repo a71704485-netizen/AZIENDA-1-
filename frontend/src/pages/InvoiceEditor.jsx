@@ -105,6 +105,9 @@ const INTERCOMPANY_COMPANIES = [
   { id: "imraan-plastics", name: "IMRAAN PLASTICS" },
 ];
 
+const isIntercompanyNotificationFailure = (error) =>
+  error.response?.data?.detail?.code === "INVOICE_DELIVERY_NOTIFICATIONS_FAILED";
+
 export default function InvoiceEditor({ express = false }) {
   const { user } = useAuth();
   const isGlobalOwner = !!(user?.is_primary_owner && user?.is_owner && !user?.is_worker);
@@ -1032,6 +1035,7 @@ export default function InvoiceEditor({ express = false }) {
         }
       }
       let deliveryFailed = false;
+      let deliveryNotificationFailed = false;
       if (submitted && intercompanyRecipientId) {
         try {
           await api.post("/intercompany/invoices/send", {
@@ -1039,11 +1043,14 @@ export default function InvoiceEditor({ express = false }) {
             recipient_company_id: intercompanyRecipientId,
           });
         } catch (deliveryError) {
-          deliveryFailed = true;
-          toast.error(`Invoice saved, but it could not be sent to the selected company: ${apiError(deliveryError)}`);
+          deliveryNotificationFailed = isIntercompanyNotificationFailure(deliveryError);
+          deliveryFailed = !deliveryNotificationFailed;
+          toast.error(deliveryNotificationFailed
+            ? "Invoice delivery was recorded, but notifications could not all be created. Edit the invoice and send it again to retry."
+            : `Invoice saved, but it could not be sent to the selected company: ${apiError(deliveryError)}`);
         }
       }
-      if (!deliveryFailed) {
+      if (!deliveryFailed && !deliveryNotificationFailed) {
         toast.success(
           submitted && intercompanyRecipientId
             ? "Invoice submitted and sent to the selected company."
@@ -1142,6 +1149,7 @@ export default function InvoiceEditor({ express = false }) {
         return;
       }
       let deliveryFailed = false;
+      let deliveryNotificationFailed = false;
       if (targetStatus !== "draft" && intercompanyRecipientId) {
         try {
           await api.post("/intercompany/invoices/send", {
@@ -1149,13 +1157,16 @@ export default function InvoiceEditor({ express = false }) {
             recipient_company_id: intercompanyRecipientId,
           });
         } catch (deliveryError) {
-          deliveryFailed = true;
-          toast.error(`Invoice updated, but it could not be sent to the selected company: ${apiError(deliveryError)}`);
+          deliveryNotificationFailed = isIntercompanyNotificationFailure(deliveryError);
+          deliveryFailed = !deliveryNotificationFailed;
+          toast.error(deliveryNotificationFailed
+            ? "Invoice delivery was recorded, but notifications could not all be created. Edit the invoice and send it again to retry."
+            : `Invoice updated, but it could not be sent to the selected company: ${apiError(deliveryError)}`);
         }
       }
       setInv(res); setPayRecords(res.payment_records || []); setEditing(false); setEditAuthorization("");
       refreshInvoiceAudit();
-      if (!deliveryFailed) {
+      if (!deliveryFailed && !deliveryNotificationFailed) {
         toast.success(
           targetStatus === "draft"
             ? "Invoice updated"

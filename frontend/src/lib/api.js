@@ -52,6 +52,7 @@ function workerWriteActionForRequest(config) {
   const path = String(config.url || "").split("?")[0].replace(/^\/api\//, "").replace(/\/+$/, "");
   const method = String(config.method || "GET").toUpperCase();
   if (!["POST", "PUT", "PATCH", "DELETE"].includes(method) || /\/authorize(?:-|$)/.test(path)) return null;
+  if (method === "POST" && path === "intercompany/invoices/send") return null;
   if (method === "POST" && path === "invoices/bulk-delete") return "invoices:delete";
   const section = /^invoices\/[^/]+\/payments$/.test(path)
     ? "client-payments"

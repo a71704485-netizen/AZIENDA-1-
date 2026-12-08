@@ -311,6 +311,10 @@ def test_superiqfoam_read_only_policy_allows_reads_and_company_switching():
         user,
     )
     server.enforce_superiqfoam_read_only(
+        make_request("POST", "/api/intercompany/invoices/send"),
+        user,
+    )
+    server.enforce_superiqfoam_read_only(
         make_request("DELETE", "/api/stock/stock-1"),
         {**user, "_active_company_id": "iqfoam-manufactoring"},
     )
