@@ -234,22 +234,6 @@ export const InvoiceDocument = forwardRef(function InvoiceDocument({
         <p className="border-b border-slate-400" />
       </div>}
       {activePrintTemplate?.footer_text && <p className="mt-3 whitespace-pre-line text-xs" style={{ textAlign: activePrintTemplate.alignment || "left" }}>{activePrintTemplate.footer_text}</p>}
-      {isIqFoamManufacturing && documentLabel === "INVOICE" && <div
-        className="mt-8 grid grid-cols-2 gap-10 text-slate-700"
-        style={{ breakInside: "avoid", pageBreakInside: "avoid" }}
-        data-testid="manufacturing-invoice-signatures"
-      >
-        <div>
-          <div className="h-10 border-b border-slate-500" />
-          <p className="mt-1 text-[9px] font-medium">NAME &amp; SIGNATURE</p>
-          <p className="text-[9px]">DISPATCHED BY (IQFOAM MANUFACTURING)</p>
-        </div>
-        <div>
-          <div className="h-10 border-b border-slate-500" />
-          <p className="mt-1 text-[9px] font-medium">NAME &amp; SIGNATURE</p>
-          <p className="text-[9px]">RECEIVED BY: {inv.customer_name || "CUSTOMER"}</p>
-        </div>
-      </div>}
     </div>
   );
 });
