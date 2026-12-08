@@ -43,10 +43,9 @@ export const DeliveryNote = forwardRef(function DeliveryNote({ order, signature 
         <div className={ur ? "text-left" : "text-right"}>
           <p className="text-[30px] font-bold leading-tight mb-3">{t.title}</p>
           <table className="border border-slate-800 text-[16px]">
-            <thead><tr className="bg-slate-100"><th className={cell}>{t.date}</th><th className={cell}>{t.no}</th></tr></thead>
-            <tbody><tr><td className={cell} dir="ltr">{order.expected_ship_date || new Date().toISOString().slice(0, 10)}</td><td className={`${cell} font-mono`} dir="ltr">{order.reference}</td></tr></tbody>
+            <thead><tr className="bg-slate-100"><th className={cell}>{t.date}</th><th className={cell}>{order.invoice_number ? t.invoice : t.no}</th></tr></thead>
+            <tbody><tr><td className={cell} dir="ltr">{order.expected_ship_date || new Date().toISOString().slice(0, 10)}</td><td className={`${cell} font-mono`} dir="ltr">{order.invoice_number || order.reference}</td></tr></tbody>
           </table>
-          {order.invoice_number && <p className="mt-2 text-sm"><b>{t.invoice}:</b> <span dir="ltr">{order.invoice_number}</span></p>}
         </div>
       </div>
       <div className="grid grid-cols-2 gap-6 mt-6">

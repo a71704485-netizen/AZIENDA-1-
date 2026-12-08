@@ -166,6 +166,7 @@ export default function InvoiceEditor({ express = false }) {
   const advancePaymentCustomerRef = useRef("");
   const saveLockRef = useRef(false);
   const pdfBusyRef = useRef(false);
+  const deliveryNoteReturnToInvoicesRef = useRef(false);
   const expiredQuotationPdfConfirmedRef = useRef(false);
   const [pdfBusy, setPdfBusy] = useState(false);
   const isQuotation = inv.document_type === "quotation" || (!id && sp.get("quotation") === "1");
@@ -924,7 +925,7 @@ export default function InvoiceEditor({ express = false }) {
     return true;
   };
 
-  const save = async (status, saveNewEntries = null, downloadAfterSave = false, deductStock = null, allowNegativeStock = false, resolvedCustomerId = null, saveCustomerPrices = null, customerPriceEntries = null) => {
+  const save = async (status, saveNewEntries = null, downloadAfterSave = false, deductStock = null, allowNegativeStock = false, resolvedCustomerId = null, saveCustomerPrices = null, customerPriceEntries = null, downloadDeliveryNoteAfterSave = false) => {
     if (isQuotation) {
       status = "draft";
       deductStock = false;
@@ -932,7 +933,7 @@ export default function InvoiceEditor({ express = false }) {
     if (!validate(status) || busy || saveLockRef.current) return;
     if (freeformInvoiceItems) deductStock = false;
     if (status !== "draft" && deductStock === null) {
-      setPendingStockSubmit({ action: "save", status, downloadAfterSave });
+      setPendingStockSubmit({ action: "save", status, downloadAfterSave, downloadDeliveryNoteAfterSave });
       return;
     }
     if (!id && saveNewEntries === null) {
@@ -945,7 +946,7 @@ export default function InvoiceEditor({ express = false }) {
           && canonicalInvoiceSize(price.size) === canonicalInvoiceSize(item.size)))
         .map((item) => [`${invoicePriceCategory(item.category, unifiedPriceList).toLowerCase()}|${canonicalInvoiceSize(item.size)}`, item])).values()];
       if (!knownCustomer || newProducts.length) {
-        setPendingSave({ status, newCustomer: !knownCustomer, newProducts, downloadAfterSave, deductStock });
+        setPendingSave({ status, newCustomer: !knownCustomer, newProducts, downloadAfterSave, downloadDeliveryNoteAfterSave, deductStock });
         return;
       }
     }
@@ -1005,6 +1006,7 @@ export default function InvoiceEditor({ express = false }) {
             status,
             saveNewEntries: saveNewEntries ?? false,
             downloadAfterSave,
+            downloadDeliveryNoteAfterSave,
             deductStock,
             allowNegativeStock,
             customerId,
@@ -1058,7 +1060,9 @@ export default function InvoiceEditor({ express = false }) {
         );
       }
       setPendingSave(null);
-      if (downloadAfterSave && (submitted || isQuotation)) {
+      if (downloadDeliveryNoteAfterSave && submitted) {
+        nav(`${invoicesPath}/${res.id}?delivery-note=1&return-to-invoices=1`);
+      } else if (downloadAfterSave && (submitted || isQuotation)) {
         setInv(res);
         setPdfAutoDownload(true);
         setDownloadIssuedDraft(true);
@@ -1073,10 +1077,10 @@ export default function InvoiceEditor({ express = false }) {
       if (detail?.code === "INSUFFICIENT_STOCK") {
         setPendingNegativeStock({
           items: detail.items || [],
-          retry: () => save(status, false, downloadAfterSave, deductStock, true, customerId, saveCustomerPrices, customerPriceEntries),
+          retry: () => save(status, false, downloadAfterSave, deductStock, true, customerId, saveCustomerPrices, customerPriceEntries, downloadDeliveryNoteAfterSave),
         });
       } else if (deductStock && typeof detail === "string" && detail.startsWith("Stock item not found for invoice line")) {
-        requestMissingStock(detail, () => save(status, false, downloadAfterSave, false, false, customerId, saveCustomerPrices, customerPriceEntries));
+        requestMissingStock(detail, () => save(status, false, downloadAfterSave, false, false, customerId, saveCustomerPrices, customerPriceEntries, downloadDeliveryNoteAfterSave));
       } else toast.error(apiError(e));
     } finally { saveLockRef.current = false; setBusy(false); }
   };
@@ -1106,6 +1110,7 @@ export default function InvoiceEditor({ express = false }) {
       pending.customerId,
       shouldSave,
       pending.items,
+      pending.downloadDeliveryNoteAfterSave,
     );
   };
 
@@ -1211,6 +1216,9 @@ export default function InvoiceEditor({ express = false }) {
         setPdfAutoDownload(true);
         setDownloadIssuedDraft(true);
         toast.success("Invoice issued");
+      } else if (action === "download-delivery-note") {
+        setSp({ "delivery-note": "1", "return-to-invoices": "1" }, { replace: true });
+        toast.success("Invoice issued");
       } else {
         toast.success("Invoice issued");
         nav(invoicesPath);
@@ -1233,7 +1241,7 @@ export default function InvoiceEditor({ express = false }) {
     if (!pending) return;
     setPendingStockSubmit(null);
     if (pending.action === "save") {
-      save(pending.status, null, pending.downloadAfterSave, deductStock);
+      save(pending.status, null, pending.downloadAfterSave, deductStock, false, null, null, null, pending.downloadDeliveryNoteAfterSave);
       return;
     }
     if (pending.action === "edit") {
@@ -1463,6 +1471,7 @@ export default function InvoiceEditor({ express = false }) {
   const customerBalanceLabels = invoiceCustomerBalanceLabels(settings.company_name);
   const invoiceDeliveryNote = {
     reference: inv.number || "DRAFT",
+    invoice_number: inv.number || "",
     expected_ship_date: inv.date,
     customer_name: inv.customer_name,
     customer_address: custObj.address || "",
@@ -1484,6 +1493,14 @@ export default function InvoiceEditor({ express = false }) {
     pdfBusyRef.current = true;
     setPdfBusy(true);
     try {
+      if (!isQuotation && !id) {
+        await save("issued", null, false, null, false, null, null, null, true);
+        return;
+      }
+      if (!isQuotation && inv.status === "draft") {
+        setPendingStockSubmit({ action: "download-delivery-note" });
+        return;
+      }
       if (user?.company_id === "iqfoam-manufactoring" && !isQuotation) {
         const selectedOrderId = selectedDeliveryNote.startsWith("delivery-note:")
           ? selectedDeliveryNote.slice("delivery-note:".length)
@@ -1537,7 +1554,12 @@ export default function InvoiceEditor({ express = false }) {
         `${documentFilename("Delivery-note", inv.customer_name || "Customer", inv.number || "Draft")}.pdf`,
       );
       toast.success("Delivery note PDF downloaded");
+      if (deliveryNoteReturnToInvoicesRef.current) {
+        deliveryNoteReturnToInvoicesRef.current = false;
+        nav(invoicesPath);
+      }
     } catch (error) {
+      deliveryNoteReturnToInvoicesRef.current = false;
       toast.error(`Could not download the delivery note: ${apiError(error)}`);
     } finally {
       pdfBusyRef.current = false;
@@ -1567,6 +1589,7 @@ export default function InvoiceEditor({ express = false }) {
       }
     }
     if (id && inv.id === id && customers.length && sp.get("delivery-note") === "1") {
+      deliveryNoteReturnToInvoicesRef.current = sp.get("return-to-invoices") === "1";
       setSp({}, { replace: true });
       setTimeout(downloadDeliveryNote, 500);
     }
@@ -1612,8 +1635,8 @@ export default function InvoiceEditor({ express = false }) {
           <ArrowLeft size={16} /> Back to {isQuotation ? "Quotations" : "Invoices"}
         </button>
         <div className="flex flex-wrap items-center justify-end gap-2">
-          <Btn variant="outline" onClick={downloadDeliveryNote} disabled={pdfBusy || !inv.customer_name || !invoiceDeliveryNote.items.length} data-testid="download-delivery-note-btn">
-            <Download size={15} /> {pdfBusy ? "Generating PDF..." : "Download Delivery Note PDF"}
+          <Btn variant="outline" onClick={downloadDeliveryNote} disabled={busy || pdfBusy || editing || !inv.customer_name || !invoiceDeliveryNote.items.length} data-testid="download-delivery-note-btn">
+            <Download size={15} /> {busy ? "Submitting invoice..." : pdfBusy ? "Generating PDF..." : "Download Delivery Note PDF"}
           </Btn>
           <button onClick={() => setCompactPreview((v) => !v)} className="inline-flex items-center gap-1.5 h-9 rounded-lg border border-slate-200 bg-white px-3 text-sm font-semibold text-slate-700 hover:border-primary hover:text-primary transition-colors" data-testid="toggle-invoice-preview-mode">
             {compactPreview ? <Eye size={15} /> : <EyeOff size={15} />}
@@ -1853,6 +1876,9 @@ export default function InvoiceEditor({ express = false }) {
                   {!id && !isQuotation && <Btn disabled={busy} onClick={() => save("issued")} data-testid="issue-invoice-btn"><Send size={15} /> {busy ? "Saving…" : "Issue"}</Btn>}
                   <Btn variant="outline" onClick={copyInvoice} data-testid="copy-btn-2"><Copy size={15} /> Copy</Btn>
                   <Btn variant="outline" onClick={downloadPDF} disabled={busy || pdfBusy} data-testid="download-pdf-btn"><Download size={15} /> {busy ? "Issuing..." : pdfBusy ? "Generating PDF..." : "Download PDF"}</Btn>
+                  <Btn variant="outline" onClick={downloadDeliveryNote} disabled={busy || pdfBusy || editing || !inv.customer_name || !invoiceDeliveryNote.items.length} data-testid="payment-download-delivery-note-btn">
+                    <Download size={15} /> {busy ? "Submitting invoice..." : pdfBusy ? "Generating PDF..." : "Download Delivery Note PDF"}
+                  </Btn>
                   <Btn variant="outline" onClick={printInvoice} data-testid="print-invoice-btn"><Printer size={15} /> Print</Btn>
                   {id && inv.status !== "draft" && totals.outstanding > 0 && !editing && (
                     <Btn variant="success" onClick={() => setPayModal({ amount: totals.outstanding.toFixed(2), method: "Cash", date: today(), reference: "", notes: "", idempotency_key: newKey() })} data-testid="record-payment-btn"><CreditCard size={15} /> Pay</Btn>
@@ -2021,8 +2047,8 @@ export default function InvoiceEditor({ express = false }) {
           </ul>}
           <p className="text-xs text-slate-500">If you choose not to save, the customer name and product details will still appear on this invoice only.</p>
           <div className="flex flex-wrap justify-end gap-2">
-            <Btn variant="outline" disabled={busy} onClick={() => { const { status, downloadAfterSave, deductStock } = pendingSave; setPendingSave(null); save(status, false, downloadAfterSave, deductStock); }} data-testid="invoice-dont-save-new-entry">Don't save it</Btn>
-            <Btn disabled={busy} onClick={() => save(pendingSave.status, true, pendingSave.downloadAfterSave, pendingSave.deductStock)} data-testid="invoice-save-new-entry">Save it</Btn>
+            <Btn variant="outline" disabled={busy} onClick={() => { const { status, downloadAfterSave, downloadDeliveryNoteAfterSave, deductStock } = pendingSave; setPendingSave(null); save(status, false, downloadAfterSave, deductStock, false, null, null, null, downloadDeliveryNoteAfterSave); }} data-testid="invoice-dont-save-new-entry">Don't save it</Btn>
+            <Btn disabled={busy} onClick={() => save(pendingSave.status, true, pendingSave.downloadAfterSave, pendingSave.deductStock, false, null, null, null, pendingSave.downloadDeliveryNoteAfterSave)} data-testid="invoice-save-new-entry">Save it</Btn>
           </div>
         </div>}
       </Modal>

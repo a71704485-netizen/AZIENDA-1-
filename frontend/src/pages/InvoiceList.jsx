@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { fmtMoney, fmtDate, fmtDateTime, STATUS_META, documentFilename, today } from "@/lib/format";
 import { Card, Btn, Input, Badge, PageHeader, Empty, Modal } from "@/components/common";
-import { Eye, FileText, Package, Search, Plus, Pencil, Trash2, Download, RotateCcw, Archive, MessageCircle, Link2Off, RefreshCw, LoaderCircle, Printer, Send } from "lucide-react";
+import { Eye, FileText, Package, Search, Plus, Pencil, Trash2, Download, RotateCcw, Archive, Link2Off, RefreshCw, LoaderCircle, Printer, Send, Building2 } from "lucide-react";
 import { toast } from "sonner";
 import { api, apiError } from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
@@ -42,6 +42,14 @@ const receivedInvoiceItemMeasure = (item) => {
 const invoiceStatusMeta = (invoice, currentDate) => invoice?.document_type === "quotation"
   ? QUOTATION_STATUS_META[quotationAvailabilityStatus(invoice.due_date, invoice.date, currentDate)]
   : STATUS_META[invoice?.status];
+
+function WhatsAppIcon({ size }) {
+  return (
+    <svg aria-hidden="true" focusable="false" width={size} height={size} viewBox="0 0 24 24" fill="currentColor">
+      <path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.198-.347.223-.644.074-.297-.149-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.297-.347.446-.521.149-.174.198-.298.298-.497.099-.198.05-.372-.025-.521-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51l-.57-.01c-.198 0-.52.074-.792.372s-1.04 1.016-1.04 2.479 1.065 2.875 1.213 3.074c.149.198 2.095 3.2 5.077 4.487.709.306 1.262.489 1.694.626.712.226 1.36.194 1.872.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 0 1-5.031-1.378l-.361-.214-3.741.982.999-3.648-.235-.374a9.86 9.86 0 0 1-1.51-5.26c.002-5.45 4.44-9.886 9.893-9.886 2.64.001 5.122 1.03 6.985 2.896a9.825 9.825 0 0 1 2.888 6.99c-.002 5.45-4.44 9.887-9.883 9.887m8.413-18.297A11.815 11.815 0 0 0 12.05 0C5.495 0 .16 5.335.157 11.892c-.001 2.096.547 4.143 1.588 5.946L.057 24l6.304-1.654a11.882 11.882 0 0 0 5.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 0 0-3.48-8.413Z" />
+    </svg>
+  );
+}
 
 export default function InvoiceList({ express = false }) {
   const { user } = useAuth();
@@ -1266,11 +1274,17 @@ export default function InvoiceList({ express = false }) {
                           setSendInvoiceRecipient("");
                         }}
                         data-testid={`send-invoice-to-company-${i.id}`}
-                        title="Send invoice to another company"
-                        aria-label={`Send invoice ${i.number || ""} to another company`}
-                        className="ml-2 inline-flex items-center justify-center rounded-lg border border-blue-200 bg-white p-1.5 text-blue-700 hover:bg-blue-50 transition-colors"
+                        title="Send this invoice to another company (intercompany)"
+                        aria-label={`Send invoice ${i.number || ""} to another company (intercompany)`}
+                        className="group relative ml-2 inline-flex items-center justify-center rounded-lg border border-blue-200 bg-white p-1.5 text-blue-700 hover:bg-blue-50 transition-colors"
                       >
-                        <Send size={12} />
+                        <span className="relative inline-flex items-center justify-center">
+                          <Building2 size={12} />
+                          <Send size={7} className="absolute -right-1 -top-1 rounded-full bg-white" />
+                        </span>
+                        <span className="pointer-events-none absolute bottom-full right-0 z-50 mb-1 hidden whitespace-nowrap rounded bg-slate-900 px-2 py-1 text-[10px] font-semibold text-white shadow-lg group-hover:block group-focus-visible:block">
+                          Send to another company (intercompany)
+                        </span>
                       </button>}
                       {i.status !== "draft" && i.status !== "void" && <button
                         onClick={(e) => sendInvoiceViaWhatsApp(e, i)}
@@ -1279,7 +1293,7 @@ export default function InvoiceList({ express = false }) {
                         aria-label={`Send ${documentLabel} ${i.number || (showQuotations ? "quotation" : "draft")} via WhatsApp`}
                         className="ml-2 inline-flex items-center justify-center rounded-lg border border-emerald-200 bg-white p-1.5 text-emerald-700 hover:bg-emerald-50 transition-colors"
                       >
-                        <MessageCircle size={12} />
+                        <WhatsAppIcon size={12} />
                       </button>}
                       {i.has_share_link && <button
                         onClick={(e) => revokeInvoiceShareLink(e, i)}
@@ -1758,7 +1772,7 @@ export default function InvoiceList({ express = false }) {
               data-testid="open-invoice-whatsapp"
               className="inline-flex items-center justify-center gap-2 rounded-md bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-700"
             >
-              <MessageCircle size={15} /> Open WhatsApp
+              <WhatsAppIcon size={15} /> Open WhatsApp
             </a>
           </div>
         </div>
