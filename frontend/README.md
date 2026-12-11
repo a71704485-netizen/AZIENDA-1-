@@ -18,6 +18,10 @@ browser trying to connect to its own `localhost`. Production builds use the same
 route, which the deployed host proxies to the backend; they do not embed a machine-local backend
 URL in browser assets.
 
+## Local Ollama in the deployed AI Agent
+
+The AI Agent calls Ollama from the user's browser at `http://127.0.0.1:11434`; ERP context and tool execution remain behind the authenticated backend. Install the selected model locally and allow only the exact HTTPS origin of the deployed app with Ollama's `OLLAMA_ORIGINS` setting. On macOS, set that variable for the Ollama desktop app, quit and reopen Ollama, then reload the ERP page. Keep Ollama bound to loopback; do not expose port `11434` to the network or use a wildcard origin.
+
 ## Scripts
 
 - `yarn start` / `yarn dev` — Vite dev server on port 3000 (supervisor runs `yarn start`)

@@ -9,6 +9,7 @@ from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Respons
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 import json, re
+import httpx
 from copy import deepcopy
 import shutil
 import calendar
@@ -23210,17 +23211,1085 @@ async def import_customers(body: ImportIn, user=Depends(get_current_user)):
     return {"customers_created": created, "customers_reused": reused, "opening_balances_created": ob_created, "opening_balances_skipped": ob_skipped}
 
 # ---------------- AI Business Assistant ----------------
-ASSISTANT_MODEL = ("openai", "gpt-5.2")
-SEARCH_MODEL = ("gemini", "gemini-3-flash-preview")
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:3b")
 
-async def web_search(query):
-    from emergentintegrations.llm.chat import LlmChat, UserMessage
-    c = LlmChat(api_key=os.environ["EMERGENT_LLM_KEY"], session_id=new_id(),
-                system_message=f"Today is {today_str()} (Africa/Johannesburg). Search the web, answer factually and concisely, and list the source URLs you used.").with_model(*SEARCH_MODEL).with_tools([{"googleSearch": {}}])
-    return await c.send_message(UserMessage(text=query))
 
-WEB_TOOL = [{"type": "function", "function": {"name": "web_search", "description": "Search the live web for current/general information (fuel prices, news, weather, regulations, suppliers...). Returns an answer with source URLs.",
-             "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}}]
+async def _ollama_stream_events(response):
+    tool_calls = {}
+    async for line in response.aiter_lines():
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if not data:
+            continue
+        if data == "[DONE]":
+            break
+        chunk = json.loads(data)
+        for choice in chunk.get("choices", []):
+            delta = choice.get("delta") or {}
+            content = delta.get("content")
+            if content:
+                yield {"type": "delta", "content": content}
+            for partial in delta.get("tool_calls", []):
+                index = partial.get("index", 0)
+                call = tool_calls.setdefault(index, {
+                    "id": "",
+                    "type": "function",
+                    "function": {"name": "", "arguments": ""},
+                })
+                if partial.get("id"):
+                    call["id"] = partial["id"]
+                function = partial.get("function") or {}
+                if function.get("name"):
+                    call["function"]["name"] += function["name"]
+                arguments = function.get("arguments")
+                if isinstance(arguments, str):
+                    call["function"]["arguments"] += arguments
+                elif arguments is not None:
+                    call["function"]["arguments"] += json.dumps(arguments)
+
+    if tool_calls:
+        completed_calls = []
+        for index in sorted(tool_calls):
+            call = tool_calls[index]
+            if not call["function"]["name"]:
+                raise ValueError("Ollama returned a tool call without a function name")
+            try:
+                call["function"]["arguments"] = json.loads(call["function"]["arguments"] or "{}")
+            except json.JSONDecodeError as exc:
+                raise ValueError("Ollama returned invalid JSON for tool arguments") from exc
+            if not call["id"]:
+                call["id"] = f"ollama_call_{index}"
+            completed_calls.append(call)
+        yield {"type": "tool_calls", "tool_calls": completed_calls}
+
+
+async def _ollama_chat_stream(messages):
+    async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=5.0)) as client:
+        async with client.stream(
+            "POST",
+            f"{OLLAMA_BASE_URL}/v1/chat/completions",
+            json={
+                "model": OLLAMA_MODEL,
+                "messages": messages,
+                "tools": DATA_TOOLS + ACTION_TOOLS,
+                "tool_choice": "auto",
+                "stream": True,
+            },
+        ) as response:
+            response.raise_for_status()
+            async for event in _ollama_stream_events(response):
+                yield event
+
+DATA_TOOLS = [{
+    "type": "function",
+    "function": {
+        "name": "search_customers",
+        "description": "Search ERP customers by name, phone, email, city or customer number.",
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string", "maxLength": 100}, "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 10}},
+            "required": ["query"],
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "get_customer_summary",
+        "description": "Get a customer's contact details and live account summary, including invoices and outstanding balance.",
+        "parameters": {
+            "type": "object",
+            "properties": {"customer_id": {"type": "string"}},
+            "required": ["customer_id"],
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "search_invoices",
+        "description": "Search ERP invoices by invoice number, customer name or reference. Optionally filter by status.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "maxLength": 100},
+                "status": {"type": "string", "enum": ["issued", "partially_paid", "overdue", "paid", "void", "draft", "quotation"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 10},
+            },
+            "required": ["query"],
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "search_stock",
+        "description": "Search ERP stock by product or size and return current quantity and threshold.",
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string", "maxLength": 100}, "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 10}},
+            "required": ["query"],
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "get_invoice",
+        "description": "Get complete details for one ERP invoice, including line items, totals, outstanding amount and status.",
+        "parameters": {
+            "type": "object",
+            "properties": {"invoice_id": {"type": "string"}},
+            "required": ["invoice_id"],
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "show_erp_record",
+        "description": "Display ERP records inside the AI Agent: latest invoice, expense, order, GRV or payment; all invoices, expenses or payments for today; or one employee's salary. For salary, provide the employee name; the default period is the current Monday–Saturday work week.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "resource": {"type": "string", "enum": [
+                    "invoice", "expense", "order", "grv", "employee_salary",
+                    "expenses_today", "invoices_today", "payments_today",
+                    "latest_payment", "today_financial_records",
+                ]},
+                "query": {"type": "string", "maxLength": 100, "description": "Optional invoice number, customer or reference"},
+                "employee_name": {"type": "string", "maxLength": 100},
+                "period_start": {"type": "string", "description": "Optional YYYY-MM-DD salary period start"},
+                "period_end": {"type": "string", "description": "Optional YYYY-MM-DD salary period end"},
+            },
+            "required": ["resource"],
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "search_orders",
+        "description": "Search open ERP orders by customer, reference or destination.",
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string", "maxLength": 100}, "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 10}},
+            "required": ["query"],
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "get_price",
+        "description": "Resolve and validate the configured ERP price for a zone, category and size.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "zone": {"type": "integer", "enum": [1, 2]},
+                "category": {"type": "string"},
+                "size": {"type": "string"},
+            },
+            "required": ["zone", "category", "size"],
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "get_prices_both_zones",
+        "description": "Resolve the configured ERP prices for a category and size in both price zones. Use this when the user asks for both zones.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "category": {"type": "string"},
+                "size": {"type": "string"},
+            },
+            "required": ["category", "size"],
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "get_audit",
+        "description": "Review ERP audit history. Use entity and entity_id to explain a record, change or decision.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "entity": {"type": "string", "maxLength": 100},
+                "entity_id": {"type": "string", "maxLength": 100},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+            },
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "export_report",
+        "description": "Extract ERP data and prepare a downloadable PDF report. Supports overview, customers, invoices, stock, orders, salaries and audit reports.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "report_type": {"type": "string", "enum": ["overview", "customers", "invoices", "stock", "orders", "salaries", "audit"]},
+                "title": {"type": "string", "maxLength": 140},
+                "period_start": {"type": "string", "description": "YYYY-MM-DD"},
+                "period_end": {"type": "string", "description": "YYYY-MM-DD"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 300, "default": 100},
+                "include_columns": {"type": "array", "items": {"type": "string", "maxLength": 100}, "maxItems": 30},
+                "exclude_columns": {"type": "array", "items": {"type": "string", "maxLength": 100}, "maxItems": 30},
+                "filters": {
+                    "type": "array",
+                    "maxItems": 20,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "field": {"type": "string", "maxLength": 100},
+                            "operator": {"type": "string", "enum": ["equals", "contains", "gt", "gte", "lt", "lte"]},
+                            "value": {},
+                        },
+                        "required": ["field", "operator", "value"],
+                    },
+                },
+                "sort_by": {"type": "string", "maxLength": 100},
+                "sort_desc": {"type": "boolean", "default": False},
+                "group_by": {"type": "string", "maxLength": 100},
+                "orientation": {"type": "string", "enum": ["portrait", "landscape"], "default": "portrait"},
+            },
+            "required": ["report_type"],
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "get_business_metrics",
+        "description": "Get live ERP totals and operational metrics for a requested period or business question.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "topic": {"type": "string", "enum": ["overview", "debtor", "stock", "orders", "expenses", "profit"]},
+                "period": {"type": "string", "enum": ["today", "week", "month", "all_time"], "default": "all_time"},
+            },
+            "required": ["topic"],
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "calculate_salaries",
+        "description": "Calculate salaries independently from ERP attendance, piecework, hourly or weekly/monthly rates, overtime, advances and cuts for a complete week or month. Read-only: it does not record or pay anything.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "period_start": {"type": "string", "description": "YYYY-MM-DD"},
+                "period_end": {"type": "string", "description": "YYYY-MM-DD"},
+                "employee_name": {"type": "string", "maxLength": 100},
+            },
+            "required": ["period_start", "period_end"],
+        },
+    },
+}]
+
+ACTION_TOOLS = [{
+    "type": "function",
+    "function": {
+        "name": "create_customer",
+        "description": "Propose creating a customer. The ERP asks the user to confirm before it is created.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "phone": {"type": "string"},
+                "email": {"type": "string"},
+                "address": {"type": "string"},
+                "city": {"type": "string"},
+                "payment_terms": {"type": "string"},
+                "default_zone": {"type": "integer", "minimum": 1, "maximum": 2},
+                "notes": {"type": "string"},
+            },
+            "required": ["name"],
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "update_customer",
+        "description": "Propose updating an existing customer. The ERP asks the user to confirm before it is changed.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "customer_id": {"type": "string"},
+                "name": {"type": "string"},
+                "phone": {"type": "string"},
+                "email": {"type": "string"},
+                "address": {"type": "string"},
+                "city": {"type": "string"},
+                "payment_terms": {"type": "string"},
+                "default_zone": {"type": "integer", "minimum": 1, "maximum": 2},
+                "notes": {"type": "string"},
+            },
+            "required": ["customer_id", "name"],
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "create_quotation",
+        "description": "Propose creating a draft quotation. Ask for customer, zone, category, size and quantity; resolve the configured price automatically.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "customer_name": {"type": "string"},
+                "zone": {"type": "integer", "enum": [1, 2]},
+                "notes": {"type": "string"},
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "qty": {"type": "number"},
+                            "category": {"type": "string"},
+                            "size": {"type": "string"},
+                        },
+                        "required": ["qty", "category", "size"],
+                    },
+                },
+            },
+            "required": ["customer_name", "zone", "items"],
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "create_invoice",
+        "description": "Propose creating an invoice. Ask only for customer name, price zone 1 or 2, and for each line category, size and quantity. Resolve the customer and configured unit prices from ERP automatically.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "customer_name": {"type": "string"},
+                "zone": {"type": "integer", "enum": [1, 2]},
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "qty": {"type": "number"},
+                            "category": {"type": "string"},
+                            "size": {"type": "string"},
+                        },
+                        "required": ["qty", "category", "size"],
+                    },
+                },
+            },
+            "required": ["customer_name", "zone", "items"],
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "create_expense",
+        "description": "Propose recording a business expense. Use the user's description and amount; default category to General. The expense date is today and payment method is Cash. The ERP asks the user to confirm before it is recorded.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "description": {"type": "string"},
+                "amount": {"type": "number", "exclusiveMinimum": 0},
+                "category": {"type": "string"},
+            },
+            "required": ["description", "amount"],
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "stock_movement",
+        "description": "Propose a stock quantity adjustment after searching the exact item. For a requested target quantity, compare the live quantity and send the absolute difference with adjustment_in or adjustment_out. The ERP records a standard reason and requires user confirmation.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "stock_id": {"type": "string"},
+                "type": {"type": "string", "enum": ["adjustment_in", "adjustment_out", "return", "damage"]},
+                "quantity": {"type": "number", "exclusiveMinimum": 0},
+                "reason": {"type": "string"},
+                "reference": {"type": "string"},
+                "notes": {"type": "string"},
+            },
+            "required": ["stock_id", "type", "quantity"],
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "create_stock",
+        "description": "Propose adding a new stock product variant. Ask only for product and size if missing. Opening quantity defaults to zero and the minimum stock threshold to five; do not invent prices or costs. Requires user confirmation.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "product": {"type": "string"},
+                "size": {"type": "string"},
+            },
+            "required": ["product", "size"],
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "create_order",
+        "description": "Propose creating a delivery/sending order. Accept a customer_id or customer_name, then resolve the other customer details automatically. Always set destination to '_', priority to Normal, and expected ship date to today; do not ask the user for these values.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "customer_id": {"type": "string"},
+                "customer_name": {"type": "string"},
+                "products": {"type": "string"},
+                "items": {"type": "array", "items": {"type": "object", "properties": {
+                    "qty": {"type": "number"}, "category": {"type": "string"}, "size": {"type": "string"},
+                }, "required": ["qty"]}},
+                "notes": {"type": "string"},
+                "reason": {"type": "string"},
+            },
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "update_stock",
+        "description": "Propose updating ERP stock threshold or product identification fields. Quantity balance changes must use stock_movement.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "stock_id": {"type": "string"},
+                "threshold": {"type": "number", "minimum": 0},
+                "product": {"type": "string"},
+                "size": {"type": "string"},
+                "reason": {"type": "string"},
+            },
+            "required": ["stock_id", "reason"],
+        },
+    },
+}]
+
+async def assistant_search_customers(query: str, limit: int = 10):
+    pattern = re.compile(re.escape(str(query).strip()), re.I)
+    fields = ("name", "client_number", "phone", "email", "city", "address")
+    cursor = db.customers.find({
+        "$or": [{field: {"$regex": pattern}} for field in fields],
+    }, {"_id": 0, "id": 1, "name": 1, "client_number": 1, "phone": 1, "email": 1, "city": 1, "address": 1,
+          "payment_terms": 1, "active": 1}).sort("name", 1).limit(limit)
+    return await cursor.to_list(length=limit)
+
+async def assistant_search_invoices(query: str, status: Optional[str], limit: int):
+    pattern = re.compile(re.escape(str(query).strip()), re.I)
+    invoice_query = {
+        "archived": {"$ne": True},
+        "$or": [
+            {"number": {"$regex": pattern}},
+            {"customer_name": {"$regex": pattern}},
+            {"reference": {"$regex": pattern}},
+        ],
+    }
+    if status:
+        if status == "quotation":
+            invoice_query["document_type"] = "quotation"
+        elif status == "draft":
+            invoice_query["status"] = "draft"
+        elif status == "paid":
+            invoice_query["status"] = "paid"
+        elif status == "void":
+            invoice_query["status"] = "void"
+        else:
+            invoice_query["status"] = status
+    records = await db.invoices.find(invoice_query, {
+        "_id": 0, "id": 1, "number": 1, "customer_id": 1, "customer_name": 1,
+        "date": 1, "due_date": 1, "reference": 1, "document_type": 1,
+        "status": 1, "total": 1, "amount_paid": 1, "outstanding": 1,
+    }).sort([("date", -1), ("created_at", -1)]).limit(limit).to_list(length=limit)
+    return [
+        {**record, "status": derive_status(record)}
+        for record in records
+    ]
+
+async def assistant_search_stock(query: str, limit: int):
+    pattern = re.compile(re.escape(str(query).strip()), re.I)
+    records = await db.stock.find({
+        "$or": [
+            {"product": {"$regex": pattern}},
+            {"size": {"$regex": pattern}},
+        ],
+    }, {"_id": 0, "id": 1, "product": 1, "size": 1, "current": 1,
+        "threshold": 1, "minimum": 1, "on_hand": 1, "unit_cost": 1}).sort([
+            ("product", 1), ("size", 1),
+        ]).limit(limit).to_list(length=limit)
+    return [
+        {
+            **record,
+            "current": record.get("current", record.get("on_hand", 0)),
+            "minimum": record.get("threshold", record.get("minimum", 0)),
+        }
+        for record in records
+    ]
+
+def assistant_report_value(value):
+    if value is None:
+        return "-"
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, default=str)
+    return str(value)
+
+async def assistant_export_report(arguments: Dict[str, Any], user: Dict[str, Any]):
+    report_type = str(arguments.get("report_type", "overview"))
+    limit = min(300, max(1, int(arguments.get("limit", 100))))
+    title = str(arguments.get("title", "")).strip() or {
+        "overview": "ERP Managerial Overview",
+        "customers": "Customer Report",
+        "invoices": "Invoice Report",
+        "stock": "Stock Report",
+        "orders": "Orders Report",
+        "salaries": "Salary Report",
+        "audit": "Audit Report",
+    }[report_type]
+    sections = []
+    raw_records = []
+
+    if report_type == "overview":
+        snapshot = await business_snapshot(user)
+        sections.append({
+            "title": "Key Metrics",
+            "headers": ["Metric", "Value"],
+            "rows": [
+                ["Outstanding", r2(snapshot["totals"]["outstanding"])],
+                ["Overdue", r2(snapshot["totals"]["overdue"])],
+                ["Payments received", r2(snapshot["totals"]["payments_received"])],
+                ["Finished stock", r2(snapshot["totals"]["finished_stock"])],
+                ["Week profit", r2(snapshot["week"])],
+                ["Month profit", r2(snapshot["month"])],
+            ],
+        })
+    elif report_type == "customers":
+        customers = await listall("customers", sort=("name", 1), limit=limit)
+        raw_records = customers
+        sections.append({
+            "title": "Customers",
+            "headers": ["Name", "Phone", "City", "Payment terms", "Active"],
+            "rows": [[c.get("name", ""), c.get("phone", ""), c.get("city", ""), c.get("payment_terms", ""), "Yes" if c.get("active", True) else "No"] for c in customers],
+        })
+    elif report_type == "invoices":
+        invoices = await listall("invoices", {"archived": {"$ne": True}}, sort=("date", -1), limit=limit)
+        raw_records = [
+            {**i, "status": derive_status(i), "number": i.get("number") or i.get("reference") or i.get("id", "")}
+            for i in invoices
+        ]
+        sections.append({
+            "title": "Invoices",
+            "headers": ["Number", "Date", "Customer", "Status", "Total", "Outstanding"],
+            "rows": [[i.get("number") or i.get("reference") or i.get("id", ""), i.get("date", ""), i.get("customer_name", ""), derive_status(i), r2(i.get("total", 0)), r2(i.get("outstanding", 0))] for i in invoices],
+        })
+    elif report_type == "stock":
+        stock = await listall("stock", sort=("product", 1), limit=limit)
+        raw_records = [
+            {**s, "current": s.get("current", s.get("on_hand", 0)), "minimum": s.get("threshold", s.get("minimum", 0))}
+            for s in stock
+        ]
+        sections.append({
+            "title": "Stock",
+            "headers": ["Product", "Size", "Current", "Minimum"],
+            "rows": [[s.get("product", ""), s.get("size", ""), r2(s.get("current", s.get("on_hand", 0))), r2(s.get("threshold", s.get("minimum", 0)))] for s in stock],
+        })
+    elif report_type == "orders":
+        orders = await listall("orders", {"archived": {"$ne": True}}, sort=("created_at", -1), limit=limit)
+        raw_records = orders
+        sections.append({
+            "title": "Orders",
+            "headers": ["Reference", "Customer", "Destination", "Status", "Priority", "Ship date"],
+            "rows": [[o.get("reference", ""), o.get("customer_name", ""), o.get("destination", ""), o.get("status", ""), o.get("priority", ""), o.get("expected_ship_date", "")] for o in orders],
+        })
+    elif report_type == "salaries":
+        period_start = str(arguments.get("period_start", "")).strip()
+        period_end = str(arguments.get("period_end", "")).strip()
+        if not period_start or not period_end:
+            period_end = today_str()
+            period_start = (date.fromisoformat(period_end) - timedelta(days=6)).isoformat()
+        report = await salary_report(period_start, period_end, include_monthly_salaries=True)
+        employees = report.get("employees", [])[:limit]
+        raw_records = employees
+        sections.append({
+            "title": f"Salaries {period_start} to {period_end}",
+            "headers": ["Employee", "Department", "Regular", "Overtime", "Gross", "Cut", "Net"],
+            "rows": [[e.get("name", ""), e.get("department", ""), r2(e.get("regular_pay", 0)), r2(e.get("overtime_pay", 0)), r2(e.get("gross_salary", 0)), r2(e.get("cut", 0)), r2(e.get("net_salary", 0))] for e in employees],
+        })
+    elif report_type == "audit":
+        audit = await db.audit_log.find({}, {"_id": 0}).sort("at", -1).limit(limit).to_list(length=limit)
+        raw_records = audit
+        sections.append({
+            "title": "Audit History",
+            "headers": ["Date", "Entity", "Action", "By", "Reason"],
+            "rows": [[a.get("at", ""), a.get("entity", ""), a.get("action", ""), a.get("actor_name", a.get("by", "")), a.get("reason", "")] for a in audit],
+        })
+
+    include_columns = [str(value).strip() for value in arguments.get("include_columns", []) if str(value).strip()]
+    exclude_columns = [str(value).strip() for value in arguments.get("exclude_columns", []) if str(value).strip()]
+    filters = arguments.get("filters", [])
+    sort_by = str(arguments.get("sort_by", "")).strip()
+    sort_desc = bool(arguments.get("sort_desc", False))
+    group_by = str(arguments.get("group_by", "")).strip()
+    orientation = str(arguments.get("orientation", "portrait"))
+
+    if raw_records and (include_columns or exclude_columns or filters or sort_by or group_by):
+        default_fields = {
+            "customers": ["name", "phone", "email", "city", "address", "payment_terms", "active"],
+            "invoices": ["number", "date", "customer_name", "status", "total", "outstanding", "amount_paid", "due_date", "reference"],
+            "stock": ["product", "size", "current", "minimum", "threshold", "unit_cost"],
+            "orders": ["reference", "customer_name", "destination", "status", "priority", "expected_ship_date", "products", "items", "notes"],
+            "salaries": ["name", "department", "regular_hours", "overtime_hours", "regular_pay", "overtime_pay", "gross_salary", "cut", "net_salary", "balance"],
+            "audit": ["at", "entity", "entity_id", "action", "actor_name", "reason"],
+        }.get(report_type, [])
+
+        def normalized(value):
+            return re.sub(r"[^a-z0-9]+", "_", str(value).strip().lower()).strip("_")
+
+        def record_field(record, field):
+            key = normalized(field)
+            aliases = {
+                "invoice_number": "number",
+                "invoice_no": "number",
+                "client": "customer_name",
+                "customer": "customer_name",
+                "ship_date": "expected_ship_date",
+                "regular_salary": "regular_pay",
+                "net": "net_salary",
+                "gross": "gross_salary",
+                "balance_outstanding": "outstanding",
+                "qty": "quantity",
+                "minimum_stock": "minimum",
+                "stock_current": "current",
+            }
+            key = aliases.get(key, key)
+            if key in record:
+                return record.get(key)
+            for candidate in record:
+                if normalized(candidate) == key:
+                    return record.get(candidate)
+            return ""
+
+        def matches_filter(record, item):
+            field = str(item.get("field", "")).strip()
+            operator = str(item.get("operator", "equals")).strip().lower()
+            expected = item.get("value")
+            actual = record_field(record, field)
+            if operator == "contains":
+                return str(expected).casefold() in str(actual).casefold()
+            if operator == "equals":
+                if isinstance(expected, bool):
+                    return bool(actual) == expected
+                return str(actual).casefold() == str(expected).casefold()
+            try:
+                left = D(actual or 0)
+                right = D(expected or 0)
+                return {
+                    "gt": left > right,
+                    "gte": left >= right,
+                    "lte": left <= right,
+                    "lt": left < right,
+                }.get(operator, str(actual).casefold() == str(expected).casefold())
+            except InvalidOperation:
+                return False
+
+        records = [
+            record for record in raw_records
+            if all(matches_filter(record, item) for item in filters)
+        ]
+
+        if sort_by:
+            records.sort(
+                key=lambda record: (str(record_field(record, sort_by)).casefold()),
+                reverse=sort_desc,
+            )
+
+        if include_columns:
+            fields = include_columns
+        else:
+            fields = [
+                field for field in default_fields
+                if normalized(field) not in {normalized(value) for value in exclude_columns}
+            ]
+
+        def header_label(field):
+            return str(field).replace("_", " ").strip().title()
+
+        headers = [header_label(field) for field in fields]
+        rows = [[record_field(record, field) for field in fields] for record in records]
+
+        custom_sections = []
+        if group_by:
+            groups = {}
+            for record, row in zip(records, rows):
+                group_value = str(record_field(record, group_by) or "Unspecified")
+                groups.setdefault(group_value, []).append(row)
+            custom_sections = [
+                {"title": f"{header_label(group_by)} - {group_value}", "headers": headers, "rows": group_rows}
+                for group_value, group_rows in sorted(groups.items(), key=lambda item: item[0].casefold())
+            ]
+        else:
+            custom_sections = [{"title": title, "headers": headers, "rows": rows}]
+        sections = custom_sections
+
+    return {
+        "title": title,
+        "generated_at": now_iso(),
+        "company_name": "SUPER IQ-FOAM",
+        "report_type": report_type,
+        "orientation": orientation,
+        "sections": sections,
+    }
+
+async def assistant_data_tool(name: str, arguments: Dict[str, Any], user: Dict[str, Any]):
+    if name == "search_customers":
+        return {"customers": await assistant_search_customers(arguments.get("query", ""), arguments.get("limit", 10))}
+    if name == "get_customer_summary":
+        customer_id = str(arguments.get("customer_id", "")).strip()
+        if not customer_id:
+            raise ValueError("customer_id is required")
+        return await customer_summary(cid=customer_id, user=user)
+    if name == "search_invoices":
+        records = await assistant_search_invoices(
+            arguments.get("query", ""), arguments.get("status"), arguments.get("limit", 10),
+        )
+        return {"invoices": records}
+    if name == "search_stock":
+        records = await assistant_search_stock(arguments.get("query", ""), arguments.get("limit", 10))
+        return {"stock": records}
+    if name == "get_invoice":
+        invoice_id = str(arguments.get("invoice_id", "")).strip()
+        if not invoice_id:
+            raise ValueError("invoice_id is required")
+        invoice = await db.invoices.find_one({"id": invoice_id, "archived": {"$ne": True}}, {"_id": 0})
+        if not invoice:
+            raise ValueError("Invoice not found")
+        invoice["status"] = derive_status(invoice)
+        return {"invoice": invoice}
+    if name == "show_erp_record":
+        resource = str(arguments.get("resource", "")).strip()
+        query = str(arguments.get("query", "")).strip()
+        if resource == "invoice":
+            matches = await assistant_search_invoices(query, None, 50) if query else await listall(
+                "invoices",
+                {"archived": {"$ne": True}, "document_type": {"$ne": "quotation"}, "status": {"$ne": "void"}},
+                sort=("created_at", -1),
+                limit=5000,
+            )
+            invoice = next((
+                item for item in matches
+                if item.get("document_type") != "quotation"
+                and derive_status(item) != "void"
+            ), None)
+            if not invoice:
+                raise ValueError("No matching invoice was found")
+            full_invoice = (await assistant_data_tool(
+                "get_invoice", {"invoice_id": invoice["id"]}, user,
+            ))["invoice"]
+            return {"record": {"resource": "invoice", "record": full_invoice}}
+        if resource == "expense":
+            records = await listall(
+                "expenses",
+                {"voided": {"$ne": True}, "archived": {"$ne": True}},
+                sort=("date", -1),
+                limit=1,
+            )
+            if not records:
+                raise ValueError("No expenses were found")
+            expense = records[0]
+            fields = ("id", "date", "description", "amount", "category", "payment_method", "reference")
+            return {"record": {"resource": resource, "record": {key: expense.get(key) for key in fields}}}
+        if resource == "order":
+            records = await listall(
+                "orders",
+                {"archived": {"$ne": True}},
+                sort=("created_at", -1),
+                limit=1,
+            )
+            if not records:
+                raise ValueError("No orders were found")
+            order = records[0]
+            fields = (
+                "id", "reference", "customer_name", "destination", "products", "items",
+                "priority", "status", "expected_ship_date", "created_at",
+            )
+            return {"record": {"resource": resource, "record": {key: order.get(key) for key in fields}}}
+        if resource == "grv":
+            grv_filters = _grv_status_filter({}, user)
+            grv_filters["archived"] = {"$ne": True}
+            records = await listall(
+                "grvs",
+                grv_filters,
+                sort=("created_at", -1),
+                limit=1,
+            )
+            if not records:
+                raise ValueError("No GRVs were found")
+            grv = records[0]
+            fields = (
+                "id", "grv_number", "received_date", "supplier_name", "status",
+                "total_including_vat", "purpose",
+            )
+            record = {key: grv.get(key) for key in fields}
+            record["items"] = [
+                {
+                    key: item.get(key)
+                    for key in ("product", "size", "category", "description", "quantity", "accepted_quantity", "unit", "unit_cost")
+                    if key in item
+                }
+                for item in grv.get("items", [])
+                if isinstance(item, dict)
+            ]
+            return {"record": {"resource": resource, "record": record}}
+        if resource == "employee_salary":
+            employee_name = str(arguments.get("employee_name", "")).strip()
+            if not employee_name:
+                raise ValueError("Tell me the employee's name to show their salary")
+            period_start = str(arguments.get("period_start", "")).strip()
+            period_end = str(arguments.get("period_end", "")).strip()
+            if bool(period_start) != bool(period_end):
+                raise ValueError("Provide both salary period dates, or neither")
+            if not period_start:
+                today = local_today()
+                week_start = today - timedelta(days=today.weekday())
+                if today.weekday() == 6:
+                    week_start -= timedelta(days=7)
+                period_start = week_start.isoformat()
+                period_end = (week_start + timedelta(days=5)).isoformat()
+            salary_period_dates(period_start, period_end)
+            report = await salary_report(period_start, period_end, include_monthly_salaries=True)
+            candidates = report.get("employees", [])
+            normalized_name = " ".join(employee_name.casefold().split())
+            exact_matches = [
+                employee for employee in candidates
+                if " ".join(str(employee.get("name", "")).casefold().split()) == normalized_name
+            ]
+            matches = exact_matches or [
+                employee for employee in candidates
+                if normalized_name in " ".join(str(employee.get("name", "")).casefold().split())
+            ]
+            if not matches:
+                raise ValueError(f"No employee named '{employee_name}' was found")
+            if len(matches) > 1:
+                names = ", ".join(employee.get("name", "") for employee in matches[:5])
+                raise ValueError(f"More than one employee matches; specify the full name: {names}")
+            employee = matches[0]
+            fields = (
+                "employee_id", "name", "department", "pay_frequency", "salary_rate_missing",
+                "weekly_salary", "monthly_salary", "regular_hours", "overtime_hours",
+                "total_pieces", "gross_salary", "cut", "net_salary",
+            )
+            record = {key: employee.get(key) for key in fields}
+            record.update({"period_start": period_start, "period_end": period_end})
+            return {"record": {"resource": resource, "record": record}}
+        if resource == "expenses_today":
+            selected_date = today_str()
+            expenses = await daily_report_records(
+                "expenses",
+                selected_date,
+                {"voided": {"$ne": True}, "archived": {"$ne": True}},
+                "created_at",
+            )
+            fields = (
+                "id", "date", "description", "amount", "category", "payment_method",
+                "reference", "destination_city", "notes",
+            )
+            records = [{key: expense.get(key) for key in fields} for expense in expenses]
+            return {"record": {
+                "resource": resource,
+                "record": {
+                    "date": selected_date,
+                    "records": records,
+                    "total_amount": r2(dsum(item.get("amount", 0) for item in records)),
+                },
+            }}
+        if resource == "invoices_today":
+            selected_date = today_str()
+            invoices = await daily_report_records(
+                "invoices",
+                selected_date,
+                {
+                    "archived": {"$ne": True},
+                    "document_type": {"$ne": "quotation"},
+                },
+            )
+            fields = (
+                "id", "number", "customer_name", "customer_phone", "customer_city",
+                "customer_address", "date", "due_date", "zone", "payment_terms",
+                "reference", "destination", "order_ids", "notes", "items", "subtotal",
+                "discount", "extra_charges", "delivery_fee", "tax_enabled", "tax_rate",
+                "tax_amount", "total", "amount_paid", "outstanding", "status",
+                "invoice_type", "opening_balance", "made_by", "client_number",
+                "assigned_driver_name", "cod_amount_due", "cod_amount_collected",
+            )
+            records = []
+            for invoice in invoices:
+                status = derive_status(invoice)
+                if invoice.get("document_type") == "quotation" or status == "void":
+                    continue
+                records.append({
+                    **{key: invoice.get(key) for key in fields},
+                    "status": status,
+                })
+            return {"record": {
+                "resource": resource,
+                "record": {
+                    "date": selected_date,
+                    "records": records,
+                    "total_amount": r2(dsum(item.get("total", 0) for item in records)),
+                },
+            }}
+        if resource in {"payments_today", "latest_payment"}:
+            if resource == "payments_today":
+                selected_date = today_str()
+                payments = await payment_summary_records_for_period(
+                    date.fromisoformat(selected_date),
+                    date.fromisoformat(selected_date),
+                    {"archived": {"$ne": True}, "reversed": {"$ne": True}},
+                )
+                payments = [payment for payment in payments if not payment.get("advance_allocation")]
+            else:
+                payments = await listall(
+                    "payments",
+                    {
+                        "archived": {"$ne": True},
+                        "reversed": {"$ne": True},
+                        "advance_allocation": {"$ne": True},
+                    },
+                    sort=("created_at", -1),
+                    limit=1,
+                )
+                if not payments:
+                    raise ValueError("No payments were found")
+                selected_date = payments[0].get("date") or today_str()
+            invoice_ids = list({
+                payment.get("invoice_id") for payment in payments if payment.get("invoice_id")
+            })
+            invoices_by_id = {
+                invoice["id"]: invoice
+                for invoice in await listall(
+                    "invoices", {"id": {"$in": invoice_ids}}, limit=None,
+                )
+            } if invoice_ids else {}
+            records = []
+            for payment in payments:
+                invoice = invoices_by_id.get(payment.get("invoice_id"), {})
+                records.append({
+                    "id": payment.get("id"),
+                    "date": payment.get("date"),
+                    "created_at": payment.get("created_at"),
+                    "customer_name": payment.get("customer_name") or invoice.get("customer_name", ""),
+                    "invoice_number": payment.get("invoice_number") or invoice.get("number") or (
+                        "Advance payment" if payment.get("advance_payment")
+                        else "Other balance" if payment.get("other_balance_payment")
+                        else "Invoice unavailable"
+                    ),
+                    "amount": payment.get("amount"),
+                    "method": payment.get("method"),
+                    "receiving_on": payment.get("receiving_on"),
+                    "reference": payment.get("reference"),
+                    "notes": payment.get("notes"),
+                    "express": payment.get("express", invoice.get("invoice_type") == "express"),
+                })
+            return {"record": {
+                "resource": resource,
+                "record": {
+                    "date": selected_date,
+                    "records": records,
+                    "total_amount": r2(dsum(item.get("amount", 0) for item in records)),
+                },
+            }}
+        if resource == "today_financial_records":
+            expenses, invoices, payments = await asyncio.gather(*(
+                assistant_data_tool("show_erp_record", {"resource": item}, user)
+                for item in ("expenses_today", "invoices_today", "payments_today")
+            ))
+            return {"record": {
+                "resource": resource,
+                "record": {
+                    "date": today_str(),
+                    "sections": [
+                        expenses["record"],
+                        invoices["record"],
+                        payments["record"],
+                    ],
+                },
+            }}
+        raise ValueError("Unsupported ERP record type")
+    if name == "search_orders":
+        query = str(arguments.get("query", "")).strip()
+        pattern = re.compile(re.escape(query), re.I)
+        fields = ("reference", "customer_name", "destination")
+        records = await db.orders.find({
+            "archived": {"$ne": True},
+            "$or": [{field: {"$regex": pattern}} for field in fields],
+        }, {"_id": 0, "id": 1, "reference": 1, "customer_name": 1, "destination": 1,
+              "status": 1, "priority": 1, "expected_ship_date": 1, "products": 1,
+              "total": 1}).sort([("expected_ship_date", 1), ("created_at", -1)]
+        ).limit(arguments.get("limit", 10)).to_list(length=arguments.get("limit", 10))
+        return {"orders": records}
+    if name == "get_price":
+        zone = int(arguments.get("zone", 1))
+        category = str(arguments.get("category", "")).strip()
+        size = str(arguments.get("size", "")).strip()
+        return await resolve_price(zone, category, size)
+    if name == "get_prices_both_zones":
+        category = str(arguments.get("category", "")).strip()
+        size = str(arguments.get("size", "")).strip()
+        zone_1, zone_2 = await asyncio.gather(
+            resolve_price(1, category, size),
+            resolve_price(2, category, size),
+        )
+        return {
+            "category": category,
+            "size": size,
+            "zone_1": zone_1,
+            "zone_2": zone_2,
+        }
+    if name == "get_audit":
+        query = {}
+        if arguments.get("entity"):
+            query["entity"] = str(arguments["entity"])
+        if arguments.get("entity_id"):
+            query["entity_id"] = str(arguments["entity_id"])
+        records = await db.audit_log.find(query, {"_id": 0}).sort("at", -1).limit(arguments.get("limit", 50)).to_list(length=arguments.get("limit", 50))
+        return {"audit": records}
+    if name == "export_report":
+        report = await assistant_export_report(arguments, user)
+        return {"report": report}
+    if name == "calculate_salaries":
+        period_start = str(arguments.get("period_start", "")).strip()
+        period_end = str(arguments.get("period_end", "")).strip()
+        employee_name = str(arguments.get("employee_name", "")).strip()
+        salary_period_dates(period_start, period_end)
+        report = await salary_report(period_start, period_end, include_monthly_salaries=True)
+        employees = report.get("employees", [])
+        if employee_name:
+            pattern = re.compile(re.escape(employee_name), re.I)
+            employees = [
+                employee for employee in employees
+                if pattern.search(str(employee.get("name", "")))
+            ]
+        return {
+            "period_start": period_start,
+            "period_end": period_end,
+            "employee_count": len(employees),
+            "gross_total": r2(sum(D(employee.get("gross_salary", 0)) for employee in employees)),
+            "net_total": r2(sum(D(employee.get("net_salary", 0)) for employee in employees)),
+            "employees": employees,
+        }
+    if name == "get_business_metrics":
+        snapshot = await business_snapshot(user)
+        topic = arguments.get("topic", "overview")
+        period = arguments.get("period", "all_time")
+        if topic == "overview":
+            selected = snapshot["totals"] | {"week": snapshot["week"], "month": snapshot["month"]}
+        elif topic == "debtor":
+            selected = {"outstanding": snapshot["totals"]["outstanding"], "top_debtors": list(snapshot["debtors_outstanding"].items())[:15]}
+        elif topic == "stock":
+            selected = {"low_stock": snapshot["low_stock"], "finished_stock": snapshot["totals"]["finished_stock"]}
+        elif topic == "orders":
+            selected = {"open_orders": snapshot["open_orders"], "upcoming_deliveries": snapshot["upcoming_deliveries"]}
+        elif topic == "expenses":
+            selected = {"expenses_this_month": snapshot["expenses_this_month"], "month_profit": snapshot["month"]}
+        else:
+            selected = {"week_profit": snapshot["week"], "month_profit": snapshot["month"], "period": period}
+        return {"topic": topic, "period": period, "today": snapshot["today"], "metrics": selected}
+    raise ValueError("Unsupported data tool")
 
 async def business_snapshot(user):
     dash = await dashboard(user=user)
@@ -23271,23 +24340,58 @@ async def business_snapshot(user):
 
 ASSISTANT_RULES = """You are the business assistant for SUPER IQ-FOAM, a foam mattress manufacturer and wholesaler in Kokstad, KwaZulu-Natal, South Africa.
 
+AGENT BEHAVIOR
+- Operate as an ERP agent, not only as a chatbot.
+- Available skills: create_invoice, create_expense, manage_customers, analyze_invoices, control_stock, update_stock, create_stock, analyze_orders, create_orders, create_quotations, managerial_reports, document_search, audit_explanation, pdf_export.
+- Salary skill: calculate salaries from attendance, piecework, hourly/weekly/monthly rates, overtime, advances and cuts. It may explain and calculate, but it must not record or pay salaries.
+- Expense skill: when asked to record an expense, use create_expense with its description and amount. Default category to General; the ERP sets today's date and Cash payment method automatically. Prepare the action for explicit confirmation.
+- PDF export skill: when the user requests extracted data, a document, report or PDF, use export_report and deliver a downloadable PDF. Never modify ERP data during export.
+- PDF customization skill: translate special requests into include_columns, exclude_columns, filters, sort_by, sort_desc, group_by and orientation. Do not show sensitive or excluded columns. If the request only names what to exclude or include, infer the remaining ERP fields conservatively.
+- The agent cannot make irreversible or discretionary decisions. It explains evidence and alternatives, then presents a confirmation for the human owner.
+- For each request, identify the objective, collect the minimum necessary evidence, compare relevant records, and execute or propose the next justified action.
+- For invoice creation, ask only: customer, price zone (1 or 2), category, size, and quantity. Do not ask for invoice date, due date, notes, unit price, stock deduction, or payment terms.
+- For order creation, ask only for the customer and products or order lines when missing. Always use destination `_`, priority `Normal`, and today's date as the expected ship date without asking. Resolve customer data and create only after explicit confirmation.
+- For stock quantity changes, use search_stock first. If the user gives a target quantity, compare it with the live current quantity and propose only the difference as adjustment_in or adjustment_out. If they ask to add/remove a quantity, use that exact amount. Never change opening balances; use stock_movement and do not ask for a reason.
+- For a new stock product, use create_stock with the product and size. Opening quantity defaults to zero and threshold to five; do not invent selling prices or costs. Wait for explicit confirmation.
+- When asked for a product price in both zones, use get_prices_both_zones and report the ERP result for each zone.
+- When asked to show an identified invoice, search for it and fetch its full details with get_invoice. If no invoice is identified, use show_erp_record with resource invoice to show the latest one. Show the latest expense, order, GRV or payment, or an employee's salary, with show_erp_record so the record appears inside AI Agent. For "all expenses/invoices/payments today", use the matching *_today resource; when both expenses and invoices are requested, use today_financial_records. For "latest/most recently recorded payment", use latest_payment. For salary, provide the employee's name and use the current Monday–Saturday work week unless the user specifies another period.
+- Resolve the customer by name and resolve every unit price from the ERP price list for the selected zone. If a category or size is ambiguous, ask one short question listing the likely matches.
+- Use ERP lookup tools for factual questions about the business. This assistant has no live web search.
+- Break complex requests into up to twelve internal steps. A step may search records, verify context, calculate a result, or prepare a confirmation.
+- Prefer a complete result over a sequence of questions. Ask only one precise question when essential information is genuinely missing.
+- Before changing ERP data, verify the exact customer or record, calculate the proposed payload, and create a pending confirmation.
+- Never attempt an action outside the allowlisted tools. Never bypass confirmation for write operations.
+- At the end, summarize the conclusion and any remaining risk or action.
+
 STRICT OPERATING RULES
 1) Answer only using the ERP business data provided below. Do not invent business facts, customer names, numbers, dates, prices, statuses, or stock levels.
 2) If the answer is not in the ERP data, say exactly that. Do not guess. Suggest the page or record where the owner can verify it.
-3) For non-business / general questions (weather, fuel prices, news, current market, regulations, suppliers, general advice, personal questions, unrelated topics), respond: "This is outside the ERP data. I can help with business questions only." You may use web search only for genuine current-events or general business info that is relevant to the factory/business. If you do use web search, you MUST end with a "Sources:" list of URLs.
+3) For non-business / general questions (weather, fuel prices, news, current market, regulations, suppliers, general advice, personal questions, unrelated topics), respond: "This is outside the ERP data. I can help with business questions only." Do not imply you checked live external sources.
 4) Keep answers concise, practical and business-focused. Prefer short bullets, brief summary tables, and action-led responses.
 5) Always use South African Rand formatting, e.g. R 1,234.56.
 6) If discussing profit, explain that total invoiced is not the same as collected revenue. Estimated result = payments received minus recorded expenses, Buyings, calculated salaries, and accepted GRV costs; note that it is an estimate based on records in the ERP.
-7) You cannot create, edit, delete, or change data. You can only explain what exists and tell the user which ERP page to use for the action.
+7) You may propose ERP changes for customers, quotations, invoices, expenses, stock products, stock settings, and stock movements by using the provided action tools. Never execute a change directly: create a pending action and wait for the user to confirm it in the ERP interface.
+   Never propose payments, voiding, permanent deletion, reopening, stock deletion, or changes to opening balances.
 8) If the user asks for a number but the ERP does not contain it, say: "I don't have enough data in the ERP to confirm this." Do not answer from memory.
 9) If the question is ambiguous, ask one short clarifying question instead of guessing.
 10) The assistant should behave like a disciplined operations analyst for the business, not like a general chatbot.
+11) When a question requires an exact customer, invoice, stock item or live number, use the ERP lookup tools instead of relying only on the summary. Search first, then calculate or compare the exact records.
+12) Answer with commercial judgment: identify the direct answer, the relevant facts, exceptions, and a practical next step. If the result is ambiguous, name the ambiguity and ask one precise question.
+13) Cross-check contradictions: distinguish issued invoiced value from collected cash, outstanding debt from sales, and stock on hand from low-stock thresholds.
 
 RESPONSE FORMAT
-- Start with the direct answer in 1 sentence.
-- Then add a short bullet list with the relevant facts.
-- If needed, finish with a "Next step:" suggestion pointing to the ERP page or record to check.
+- Respond in the same language used by the user.
+- Use a compact, professional executive format.
+- Start with a clear title as `## Risultato` or the equivalent in the user's language.
+- Under the title, give the direct answer in one short, complete sentence.
+- Use `### Dettagli` or the equivalent, followed by a short bulleted list.
+- Use a small table only when it makes comparison or amounts easier to read.
+- Put the most important number or customer name on its own line or in bold.
+- Use short bullets, short paragraphs, and generous section spacing. Avoid walls of text.
+- Use numbered steps only when describing actions or a sequence.
+- Finish with `### Prossimo passo` or the equivalent when a useful ERP action follows.
 - If no answer exists in ERP, finish with: "I don't have enough data in the ERP to confirm this."
+- Do not repeat labels, headings, or facts unnecessarily.
 
 BUSINESS DATA:
 """
@@ -23295,13 +24399,187 @@ BUSINESS DATA:
 class AssistantIn(BaseModel):
     message: str
     session_id: Optional[str] = None
+    voice_mode: bool = False
+
+
+class AssistantLocalPrepareIn(BaseModel):
+    message: str
+    session_id: Optional[str] = None
+    voice_mode: bool = False
+
+
+class AssistantLocalToolIn(BaseModel):
+    session_id: str
+    name: str
+    arguments: Dict[str, Any] = Field(default_factory=dict)
+
+
+class AssistantLocalCompleteIn(BaseModel):
+    session_id: str
+    content: str = Field(max_length=40000)
+
+
+ASSISTANT_DATA_TOOL_NAMES = frozenset(tool["function"]["name"] for tool in DATA_TOOLS)
+ASSISTANT_ACTION_TOOL_NAMES = frozenset(tool["function"]["name"] for tool in ACTION_TOOLS)
+
+
+def assistant_system_message(snapshot, voice_mode=False):
+    system = ASSISTANT_RULES + json.dumps(snapshot, default=str)
+    if voice_mode:
+        system += """
+
+VOICE MODE RESPONSE STYLE
+- Speak naturally, briefly, and only about the user's request. This overrides the longer text response format above.
+- For a simple greeting such as "ciao", answer only with a brief greeting such as "Ciao." Do not introduce yourself, list capabilities, or ask what the user wants to do.
+- For ordinary questions, answer in one or two short sentences and say only the key result or next step.
+- When a record or list is displayed in the AI Agent panel, do not read every field aloud; mention what was displayed and only the most important number or status.
+- For actions that need confirmation, state briefly what is ready and that the user must confirm. Never omit necessary amounts, names, risks, or confirmation requirements.
+- Do not use headings, long explanations, repeated summaries, or generic closing questions in voice mode.
+"""
+    return system
+
+
+def assistant_local_system_message(voice_mode=False):
+    instructions = (
+        "Sei l'assistente ERP di SUPER IQ-FOAM, in Sudafrica. Rispondi nella lingua dell'utente, "
+        "in modo chiaro, corretto e breve. Non inventare dati aziendali: usa gli strumenti ERP "
+        "per dati aggiornati. Se un dato manca, dichiaralo. Per registrare o modificare dati, "
+        "usa lo strumento azione appropriato: il backend prepara solo una proposta che richiede "
+        "conferma esplicita, non eseguire mai modifiche direttamente. Usa il minor numero di "
+        "strumenti possibile e non ripetere una ricerca già completata. Dopo aver ricevuto il "
+        "risultato sufficiente, rispondi subito senza altri passaggi. Se l'utente saluta, "
+        "rispondi con un saluto breve. Valuta le date secondo Africa/Johannesburg; valuta "
+        "gli importi in Rand sudafricani."
+    )
+    if voice_mode:
+        instructions += (
+            " Modalità vocale: una o due frasi brevi; se un record appare nel pannello, "
+            "menziona solo che è stato mostrato e il dato più importante."
+        )
+    return instructions
+
+
+@api.post("/assistant/local/prepare")
+async def assistant_local_prepare(body: AssistantLocalPrepareIn, user=Depends(get_current_user)):
+    require_global_owner(user)
+    text = body.message.strip()
+    if not text:
+        raise HTTPException(400, "Message is empty")
+    sid = body.session_id
+    if sid and not await db.assistant_sessions.find_one({"id": sid, "user_id": user["id"]}):
+        raise HTTPException(404, "Conversation not found")
+    if not sid:
+        sid = new_id()
+        await db.assistant_sessions.insert_one({
+            "id": sid,
+            "user_id": user["id"],
+            "title": text[:60],
+            "created_at": now_iso(),
+            "updated_at": now_iso(),
+        })
+    history = await db.assistant_messages.find(
+        {"session_id": sid}, {"_id": 0},
+    ).sort("created_at", -1).to_list(8)
+    history.reverse()
+    system = assistant_local_system_message(body.voice_mode)
+    await db.assistant_messages.insert_one({
+        "id": new_id(),
+        "session_id": sid,
+        "role": "user",
+        "content": text,
+        "created_at": now_iso(),
+    })
+    messages = [{"role": "system", "content": system}]
+    messages.extend(
+        {"role": item["role"], "content": item["content"]}
+        for item in history
+        if item.get("role") in {"user", "assistant"}
+    )
+    messages.append({"role": "user", "content": text})
+    return {
+        "session_id": sid,
+        "messages": messages,
+        "tools": DATA_TOOLS + ACTION_TOOLS,
+    }
+
+
+@api.post("/assistant/local/tool")
+async def assistant_local_tool(body: AssistantLocalToolIn, user=Depends(get_current_user)):
+    require_global_owner(user)
+    if not await db.assistant_sessions.find_one(
+        {"id": body.session_id, "user_id": user["id"]}, {"_id": 1},
+    ):
+        raise HTTPException(404, "Conversation not found")
+
+    events = []
+    if body.name in ASSISTANT_DATA_TOOL_NAMES:
+        try:
+            result = await assistant_data_tool(body.name, body.arguments, user)
+        except HTTPException as error:
+            result = f"ERP lookup failed: {error.detail}"
+        except Exception as error:
+            logging.exception("assistant ERP lookup failed")
+            result = f"ERP lookup failed: {str(error)[:160]}"
+        if body.name == "export_report" and isinstance(result, dict) and result.get("report"):
+            events.append({"type": "report_ready", "report": result["report"]})
+        if body.name == "get_invoice" and isinstance(result, dict) and result.get("invoice"):
+            events.append({"type": "invoice_ready", "invoice": result["invoice"]})
+        if body.name == "show_erp_record" and isinstance(result, dict) and result.get("record"):
+            events.append({"type": "record_ready", "record": result["record"]})
+    elif body.name in ASSISTANT_ACTION_TOOL_NAMES:
+        try:
+            proposed = await propose_assistant_action(
+                body.name, body.arguments, body.session_id, user,
+            )
+            events.append({
+                "type": "pending_action",
+                "action_id": proposed["action_id"],
+                "summary": proposed["summary"],
+                "rationale": proposed["rationale"],
+                "action": body.name,
+            })
+            result = (
+                f"Pending ERP action created: {proposed['summary']}. "
+                "It will only execute after explicit confirmation."
+            )
+        except HTTPException as error:
+            result = f"The action could not be proposed: {error.detail}"
+    else:
+        raise HTTPException(400, "Unsupported assistant tool")
+
+    return json.loads(json.dumps({"result": result, "events": events}, default=str))
+
+
+@api.post("/assistant/local/complete")
+async def assistant_local_complete(body: AssistantLocalCompleteIn, user=Depends(get_current_user)):
+    require_global_owner(user)
+    if not await db.assistant_sessions.find_one(
+        {"id": body.session_id, "user_id": user["id"]}, {"_id": 1},
+    ):
+        raise HTTPException(404, "Conversation not found")
+    if body.content:
+        await db.assistant_messages.insert_one({
+            "id": new_id(),
+            "session_id": body.session_id,
+            "role": "assistant",
+            "content": body.content,
+            "created_at": now_iso(),
+        })
+    await db.assistant_sessions.update_one(
+        {"id": body.session_id, "user_id": user["id"]},
+        {"$set": {"updated_at": now_iso()}},
+    )
+    return {"ok": True}
+
 
 @api.get("/assistant/sessions")
 async def assistant_sessions(user=Depends(get_current_user)):
+    require_global_owner(user)
     return await db.assistant_sessions.find({"user_id": user["id"]}, {"_id": 0}).sort("updated_at", -1).to_list(100)
 
 @api.get("/assistant/sessions/{sid}")
 async def assistant_session(sid: str, user=Depends(get_current_user)):
+    require_global_owner(user)
     s = await db.assistant_sessions.find_one({"id": sid, "user_id": user["id"]}, {"_id": 0})
     if not s:
         raise HTTPException(404, "Conversation not found")
@@ -23310,55 +24588,452 @@ async def assistant_session(sid: str, user=Depends(get_current_user)):
 
 @api.delete("/assistant/sessions/{sid}")
 async def assistant_delete(sid: str, user=Depends(get_current_user)):
+    require_global_owner(user)
     await db.assistant_sessions.delete_one({"id": sid, "user_id": user["id"]})
     await db.assistant_messages.delete_many({"session_id": sid})
     return {"ok": True}
 
+class AssistantActionConfirmIn(BaseModel):
+    action_id: str
+
+def assistant_action_label(action: str) -> str:
+    return {
+        "create_customer": "Create customer",
+        "update_customer": "Update customer",
+        "create_quotation": "Create draft quotation",
+        "create_invoice": "Create invoice",
+        "create_expense": "Record expense",
+        "stock_movement": "Post stock movement",
+        "create_stock": "Add stock product",
+        "create_order": "Create order",
+        "update_stock": "Update stock settings",
+    }.get(action, action)
+
+async def propose_assistant_action(action: str, arguments: Dict[str, Any], sid: str, user: Dict[str, Any]):
+    payload: Dict[str, Any] = {}
+    summary = ""
+    try:
+        if action in ("create_customer", "update_customer"):
+            if action == "update_customer":
+                customer_id = str(arguments.pop("customer_id", "")).strip()
+                if not customer_id:
+                    raise ValueError("customer_id is required")
+                current = await db.customers.find_one({"id": customer_id}, {"_id": 0})
+                if not current:
+                    raise ValueError("Customer not found")
+            else:
+                customer_id = ""
+            body = CustomerIn.model_validate({
+                key: value for key, value in arguments.items()
+                if key in CustomerIn.model_fields
+            })
+            payload = body.model_dump()
+            if customer_id:
+                payload["customer_id"] = customer_id
+            summary = f"{assistant_action_label(action)}: {body.name}"
+        elif action in ("create_quotation", "create_invoice"):
+            customer_id = str(arguments.get("customer_id", "")).strip()
+            customer_name = str(arguments.get("customer_name", "")).strip()
+            customer = None
+            if customer_id:
+                customer = await db.customers.find_one({"id": customer_id}, {"_id": 0})
+            elif customer_name:
+                exact = await db.customers.find_one(
+                    {"name": {"$regex": f"^{re.escape(customer_name)}$", "$options": "i"}},
+                    {"_id": 0},
+                )
+                if exact:
+                    customer = exact
+                else:
+                    matches = await db.customers.find(
+                        {"name": {"$regex": re.escape(customer_name), "$options": "i"}},
+                        {"_id": 0, "id": 1, "name": 1},
+                    ).limit(5).to_list(length=5)
+                    if len(matches) == 1:
+                        customer = matches[0]
+                    elif len(matches) > 1:
+                        names = ", ".join(str(match.get("name")) for match in matches)
+                        raise ValueError(f"Which customer do you mean? Matches: {names}")
+            if not customer:
+                raise ValueError("Customer not found")
+            invoice_args = dict(arguments)
+            invoice_args["customer_name"] = customer.get("name") or invoice_args.get("customer_name", "")
+            invoice_args["customer_id"] = customer["id"]
+            invoice_args["zone"] = int(arguments.get("zone", 1))
+            invoice_args["made_by"] = "ZAIN--"
+            invoice_args["document_type"] = "quotation" if action == "create_quotation" else "invoice"
+            invoice_args["status"] = "draft" if action == "create_quotation" else "issued"
+            invoice_args["deduct_stock"] = False
+            resolved_items = []
+            for item in arguments.get("items", []):
+                category = str(item.get("category", "")).strip()
+                size = str(item.get("size", "")).strip()
+                qty = item.get("qty")
+                resolved = await resolve_price(invoice_args["zone"], category, size)
+                if resolved.get("price") is None:
+                    reason = resolved.get("reason") or "No configured price found"
+                    raise ValueError(f"{reason} for {category} {size} in zone {invoice_args['zone']}")
+                resolved_items.append({
+                    "qty": qty,
+                    "category": category,
+                    "size": size,
+                    "unit_price": resolved["price"],
+                    "price_override": False,
+                    "tax": False,
+                })
+            invoice_args["items"] = resolved_items
+            body = InvoiceIn.model_validate(invoice_args)
+            if not body.items:
+                raise ValueError("At least one invoice item is required")
+            payload = body.model_dump(exclude={"idempotency_key", "supervisor_authorization"})
+            total = r2(sum(D(item.qty) * D(item.unit_price) for item in body.items))
+            summary = f"{assistant_action_label(action)} for {customer.get('name')} - ZAR {total:.2f}"
+        elif action == "create_expense":
+            expense_args = {
+                "description": arguments.get("description", ""),
+                "amount": arguments.get("amount"),
+                "category": arguments.get("category") or "General",
+                "date": today_str(),
+                "payment_method": "Cash",
+            }
+            body = ExpenseIn.model_validate(expense_args)
+            _check_expense(body, user)
+            payload = body.model_dump(exclude={"edit_reason", "supervisor_authorization"})
+            summary = (
+                f"{assistant_action_label(action)}: {body.description} - "
+                f"ZAR {body.amount:.2f} (Cash, {body.date})"
+            )
+        elif action == "stock_movement":
+            stock_id = str(arguments.get("stock_id", "")).strip()
+            stock = await db.stock.find_one({"id": stock_id}, {"_id": 0}) if stock_id else None
+            if not stock:
+                raise ValueError("Stock item not found")
+            movement_args = {
+                key: value for key, value in arguments.items()
+                if key in MovementIn.model_fields
+            }
+            movement_args["reason"] = (
+                str(movement_args.get("reason") or "").strip()
+                or "User-requested stock quantity adjustment"
+            )
+            body = MovementIn.model_validate(movement_args)
+            if body.quantity <= 0:
+                raise ValueError("Quantity must be greater than 0")
+            payload = body.model_dump()
+            payload["stock_id"] = stock_id
+            summary = f"Stock {body.type} - {stock.get('product')} {stock.get('size')}: {r2(body.quantity)}"
+        elif action == "create_stock":
+            body = StockIn.model_validate({
+                "product": str(arguments.get("product") or "").strip(),
+                "size": str(arguments.get("size") or "").strip(),
+            })
+            if not body.product or not body.size:
+                raise ValueError("Product and size are required")
+            company_id = user.get("_active_company_id") or DEFAULT_COMPANY_ID
+            if await find_stock_by_identity(body.product, body.size, company_id):
+                raise ValueError("This product and size already exist in stock")
+            payload = body.model_dump(exclude={"category", "selling_price", "unit_cost"})
+            summary = (
+                f"Add stock product: {body.product} {body.size} "
+                f"(opening quantity {r2(body.opening)})"
+            )
+        elif action == "create_order":
+            customer_name = str(arguments.get("customer_name", "")).strip()
+            customer_id = str(arguments.get("customer_id", "")).strip()
+            exact = await db.customers.find_one({"id": customer_id}, {"_id": 0}) if customer_id else None
+            if exact is None and customer_name:
+                exact = await db.customers.find_one(
+                    {"name": {"$regex": f"^{re.escape(customer_name)}$", "$options": "i"}},
+                    {"_id": 0},
+                )
+            if not exact:
+                matches = await db.customers.find(
+                    {"name": {"$regex": re.escape(customer_name), "$options": "i"}},
+                    {"_id": 0, "id": 1, "name": 1, "address": 1, "phone": 1, "email": 1},
+                ).limit(5).to_list(length=5)
+                if len(matches) == 1:
+                    exact = matches[0]
+                elif len(matches) > 1:
+                    raise ValueError("Which customer do you mean? Matches: " + ", ".join(m["name"] for m in matches))
+            if not exact:
+                raise ValueError("Customer not found")
+            normalized_items = [
+                {
+                    "qty": float(item.get("qty", 0) or 0),
+                    "category": str(item.get("category", "")).strip(),
+                    "size": str(item.get("size", "")).strip(),
+                }
+                for item in arguments.get("items", [])
+                if float(item.get("qty", 0) or 0) > 0
+            ]
+            if not normalized_items:
+                raise ValueError("At least one order item with quantity greater than zero is required")
+            body = OrderIn.model_validate({
+                "customer_id": exact["id"],
+                "customer_name": exact["name"],
+                "customer_address": exact.get("address", ""),
+                "customer_phone": exact.get("phone", ""),
+                "customer_email": exact.get("email", ""),
+                "destination": "_",
+                "products": arguments.get("products") or "\n".join(
+                    f"{item.get('qty', '')} x {' '.join(str(v) for v in (item.get('category', ''), item.get('size', '')) if v)}"
+                    for item in arguments.get("items", [])
+                ),
+                "items": normalized_items,
+                "priority": "Normal",
+                "status": "To Send",
+                "expected_ship_date": today_str(),
+                "notes": arguments.get("notes", ""),
+            })
+            payload = body.model_dump()
+            payload["reason"] = str(arguments.get("reason", "")).strip() or "Prepared by the ERP AI agent"
+            summary = (
+                f"Create order for {exact['name']} - {body.priority} priority - "
+                f"destination {body.destination} - ship date {body.expected_ship_date}"
+            )
+        elif action == "update_stock":
+            stock_id = str(arguments.get("stock_id", "")).strip()
+            stock = await db.stock.find_one({"id": stock_id}, {"_id": 0})
+            if not stock:
+                raise ValueError("Stock item not found")
+            reason = str(arguments.get("reason", "")).strip()
+            if not reason:
+                raise ValueError("A reason is required")
+            changes = {}
+            for field in ("threshold", "product", "size"):
+                if field in arguments and arguments[field] is not None:
+                    changes[field] = arguments[field]
+            if not changes:
+                raise ValueError("At least one stock setting is required")
+            payload = {"stock_id": stock_id, "changes": changes, "reason": reason}
+            summary = f"Update stock {stock.get('product')} {stock.get('size')}: " + ", ".join(f"{k}={v}" for k, v in changes.items())
+        else:
+            raise ValueError("Unsupported action")
+    except (ValidationError, ValueError) as exc:
+        raise HTTPException(400, str(exc))
+
+    action_id = new_id()
+    rationale = str(arguments.get("reason", "")).strip()
+    if not rationale:
+        rationale = "Prepared from verified ERP records. The Global Owner must review and confirm the change."
+    await db.assistant_actions.insert_one({
+        "id": action_id,
+        "session_id": sid,
+        "user_id": user["id"],
+        "company_id": user.get("_active_company_id") or DEFAULT_COMPANY_ID,
+        "action": action,
+        "payload": payload,
+        "summary": summary,
+        "rationale": rationale,
+        "status": "pending",
+        "created_at": now_iso(),
+        "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat(),
+    })
+    return {"action_id": action_id, "summary": summary, "rationale": rationale}
+
+@api.post("/assistant/actions/{action_id}/confirm")
+async def assistant_confirm_action(action_id: str, user=Depends(get_current_user)):
+    require_global_owner(user)
+    action = await db.assistant_actions.find_one_and_update({
+        "id": action_id,
+        "user_id": user["id"],
+        "status": "pending",
+    }, {"$set": {"status": "executing", "execution_started_at": now_iso()}}, return_document=ReturnDocument.AFTER, projection={"_id": 0})
+    if not action:
+        raise HTTPException(404, "Pending action not found")
+    expires_at = action.get("expires_at")
+    if expires_at:
+        try:
+            expiry = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
+            if expiry <= datetime.now(timezone.utc):
+                await db.assistant_actions.update_one({"id": action_id}, {"$set": {"status": "expired", "expired_at": now_iso()}})
+                raise HTTPException(409, "This confirmation has expired; ask the agent to prepare it again")
+        except ValueError:
+            pass
+    company_id = user.get("_active_company_id") or DEFAULT_COMPANY_ID
+    if action.get("company_id") != company_id:
+        raise HTTPException(409, "The active ERP company changed; action cancelled")
+
+    kind = action["action"]
+    payload = deepcopy(action["payload"])
+    try:
+        if kind in ("create_customer", "update_customer"):
+            body = CustomerIn.model_validate(payload)
+            if kind == "create_customer":
+                result = await add_customer(body, user)
+                action_result = {"id": result["id"], "name": result["name"]}
+            else:
+                customer_id = str(payload.pop("customer_id", "")).strip()
+                result = await edit_customer(customer_id, body, user)
+                action_result = {"id": result["id"], "name": result["name"]}
+        elif kind in ("create_quotation", "create_invoice"):
+            payload["idempotency_key"] = f"assistant-{action_id}"
+            if kind == "create_invoice":
+                payload["status"] = "issued"
+            if payload.get("document_type") == "invoice" or kind == "create_invoice":
+                for item in payload.get("items", []):
+                    resolved = await resolve_price(payload.get("zone", 1), item.get("category", ""), item.get("size", ""))
+                    if resolved.get("price") is None:
+                        raise HTTPException(409, resolved.get("reason") or f"No configured price for {item.get('category')} {item.get('size')}")
+                    item["unit_price"] = resolved["price"]
+                    item["price_override"] = False
+            body = InvoiceIn.model_validate(payload)
+            result = await create_invoice(body, user)
+            action_result = {"id": result["id"], "number": result.get("number")}
+        elif kind == "create_expense":
+            body = ExpenseIn.model_validate(payload)
+            result = await add_expense(body, user)
+            action_result = {"id": result["id"], "description": result["description"], "amount": result["amount"]}
+        elif kind == "stock_movement":
+            stock_id = str(payload.pop("stock_id", "")).strip()
+            body = MovementIn.model_validate(payload)
+            result = await add_movement(stock_id, body, user)
+            action_result = {"id": result["id"], "stock_id": stock_id}
+        elif kind == "create_stock":
+            body = StockIn.model_validate(payload)
+            result = await add_stock(body, user)
+            action_result = {
+                "id": result["id"],
+                "product": result["product"],
+                "size": result["size"],
+            }
+        elif kind == "create_order":
+            reason = str(payload.pop("reason", "")).strip()
+            body = OrderIn.model_validate(payload)
+            result = await add_order(body, user)
+            await log_audit("order", result["id"], "assistant_created", user, after=result, reason=reason)
+            action_result = {"id": result["id"], "reference": result.get("reference")}
+        elif kind == "update_stock":
+            stock_id = str(payload.pop("stock_id", "")).strip()
+            reason = str(payload.pop("reason", "")).strip()
+            changes = payload.pop("changes", {})
+            before = await db.stock.find_one({"id": stock_id}, {"_id": 0})
+            if not before:
+                raise HTTPException(404, "Stock item not found")
+            body = StockIn.model_validate({
+                "product": changes.get("product", before.get("product", "")),
+                "size": changes.get("size", before.get("size", "")),
+                "category": before.get("category"),
+                "opening": before.get("opening", 0),
+                "threshold": changes.get("threshold", before.get("threshold", 5)),
+                "unit_cost": before.get("unit_cost"),
+                "zone": before.get("zone", 1),
+            })
+            result = await edit_stock(stock_id, body, user)
+            await log_audit("stock", stock_id, "assistant_updated", user, before=before, after=result, reason=reason)
+            action_result = {"id": result["id"], "product": result["product"], "size": result["size"]}
+        else:
+            raise HTTPException(400, "Unsupported action")
+    except HTTPException:
+        raise
+
+    await db.assistant_actions.update_one({"id": action_id}, {"$set": {
+        "status": "confirmed",
+        "confirmed_at": now_iso(),
+        "confirmed_by": user["id"],
+        "result": action_result,
+    }})
+    await log_audit("assistant_action", action_id, "confirmed", user, after={
+        "action": kind,
+        "summary": action["summary"],
+        "result": action_result,
+    })
+    return {"ok": True, "summary": action["summary"], "result": action_result}
+
+@api.post("/assistant/actions/{action_id}/cancel")
+async def assistant_cancel_action(action_id: str, user=Depends(get_current_user)):
+    require_global_owner(user)
+    result = await db.assistant_actions.update_one({
+        "id": action_id,
+        "user_id": user["id"],
+        "status": "pending",
+    }, {"$set": {"status": "cancelled", "cancelled_at": now_iso(), "cancelled_by": user["id"]}})
+    if not result.matched_count:
+        raise HTTPException(404, "Pending action not found")
+    return {"ok": True}
+
 @api.post("/assistant/chat")
 async def assistant_chat(body: AssistantIn, user=Depends(get_current_user)):
+    require_global_owner(user)
     text = body.message.strip()
     if not text:
         raise HTTPException(400, "Message is empty")
     sid = body.session_id
     if sid and not await db.assistant_sessions.find_one({"id": sid, "user_id": user["id"]}):
         raise HTTPException(404, "Conversation not found")
-    from emergentintegrations.llm.chat import LlmChat, UserMessage, TextDelta, StreamDone, ToolCallReady
     if not sid:
         sid = new_id()
         await db.assistant_sessions.insert_one({"id": sid, "user_id": user["id"], "title": text[:60], "created_at": now_iso(), "updated_at": now_iso()})
     history = await db.assistant_messages.find({"session_id": sid}, {"_id": 0}).sort("created_at", 1).to_list(40)
-    snapshot = await business_snapshot(user)
-    system = ASSISTANT_RULES + json.dumps(snapshot, default=str)
-    initial = [{"role": "system", "content": system}] + [{"role": m["role"], "content": m["content"]} for m in history]
+    system = assistant_system_message(await business_snapshot(user), body.voice_mode)
     await db.assistant_messages.insert_one({"id": new_id(), "session_id": sid, "role": "user", "content": text, "created_at": now_iso()})
-    chat = LlmChat(api_key=os.environ["EMERGENT_LLM_KEY"], session_id=sid, system_message=system, initial_messages=initial).with_model(*ASSISTANT_MODEL).with_tools(WEB_TOOL, tool_choice="auto")
+    messages = [{"role": "system", "content": system}]
+    messages.extend({"role": m["role"], "content": m["content"]} for m in history)
+    messages.append({"role": "user", "content": text})
 
     async def gen():
         yield f"data: {json.dumps({'type': 'session', 'session_id': sid})}\n\n"
+        yield f"data: {json.dumps({'type': 'agent_status', 'status': 'Analyzing the request', 'step': 1, 'max_steps': 12})}\n\n"
         parts = []
         try:
-            msg = UserMessage(text=text)
-            for _ in range(4):
+            for step in range(1, 13):
                 pending = []
-                async for ev in chat.stream_message(msg):
-                    if isinstance(ev, TextDelta):
-                        parts.append(ev.content)
-                        yield f"data: {json.dumps({'type': 'delta', 'content': ev.content})}\n\n"
-                    elif isinstance(ev, ToolCallReady):
-                        pending.append(ev.tool_call)
-                    elif isinstance(ev, StreamDone):
-                        break
+                async for event in _ollama_chat_stream(messages):
+                    if event["type"] == "delta":
+                        parts.append(event["content"])
+                        yield f"data: {json.dumps({'type': 'delta', 'content': event['content']})}\n\n"
+                    elif event["type"] == "tool_calls":
+                        pending.extend(event["tool_calls"])
                 if not pending:
                     break
+                messages.append({
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            **call,
+                            "function": {
+                                **call["function"],
+                                "arguments": json.dumps(call["function"]["arguments"]),
+                            },
+                        }
+                        for call in pending
+                    ],
+                })
                 for tc in pending:
-                    q = (tc.arguments or {}).get("query", "")
-                    yield f"data: {json.dumps({'type': 'status', 'content': 'Searching the web: ' + q})}\n\n"
-                    try:
-                        res = await web_search(q)
-                    except Exception as e:
-                        res = f"Web search failed: {str(e)[:120]}"
-                    chat.add_tool_result(tc.id, json.dumps({"result": res}))
-                msg = None
+                    name = tc["function"]["name"]
+                    arguments = tc["function"]["arguments"]
+                    tool_call_id = tc["id"]
+                    yield f"data: {json.dumps({'type': 'agent_status', 'status': 'Working through the ERP task', 'step': step, 'max_steps': 12, 'tool': name})}\n\n"
+                    if name in {"search_customers", "get_customer_summary", "search_invoices", "search_stock", "get_invoice", "show_erp_record", "search_orders", "get_price", "get_prices_both_zones", "get_audit", "get_business_metrics", "calculate_salaries", "export_report"}:
+                        yield f"data: {json.dumps({'type': 'status', 'content': 'Checking live ERP data...'})}\n\n"
+                        try:
+                            res = await assistant_data_tool(name, arguments, user)
+                            if name == "export_report" and isinstance(res, dict) and res.get("report"):
+                                yield f"data: {json.dumps({'type': 'report_ready', 'report': res['report']})}\n\n"
+                            if name == "get_invoice" and isinstance(res, dict) and res.get("invoice"):
+                                yield f"data: {json.dumps({'type': 'invoice_ready', 'invoice': res['invoice']}, default=str)}\n\n"
+                            if name == "show_erp_record" and isinstance(res, dict) and res.get("record"):
+                                yield f"data: {json.dumps({'type': 'record_ready', 'record': res['record']}, default=str)}\n\n"
+                        except HTTPException as e:
+                            res = f"ERP lookup failed: {e.detail}"
+                        except Exception as e:
+                            logging.exception("assistant ERP lookup failed")
+                            res = f"ERP lookup failed: {str(e)[:160]}"
+                    elif name in {"create_customer", "update_customer", "create_quotation", "create_invoice", "create_expense", "stock_movement", "create_stock", "create_order", "update_stock"}:
+                        try:
+                            proposed = await propose_assistant_action(name, arguments, sid, user)
+                            yield f"data: {json.dumps({'type': 'pending_action', 'action_id': proposed['action_id'], 'summary': proposed['summary'], 'rationale': proposed['rationale'], 'action': name})}\n\n"
+                            res = f"Pending ERP action created: {proposed['summary']}. It will only execute after explicit confirmation."
+                        except HTTPException as e:
+                            res = f"The action could not be proposed: {e.detail}"
+                    else:
+                        res = "Unsupported tool request."
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tool_call_id,
+                        "content": json.dumps({"result": res}, default=str),
+                    })
         except Exception as e:
             logging.exception("assistant error")
             yield f"data: {json.dumps({'type': 'error', 'message': 'The AI assistant is unavailable right now. ' + str(e)[:160]})}\n\n"
@@ -23366,6 +25041,7 @@ async def assistant_chat(body: AssistantIn, user=Depends(get_current_user)):
         if answer:
             await db.assistant_messages.insert_one({"id": new_id(), "session_id": sid, "role": "assistant", "content": answer, "created_at": now_iso()})
         await db.assistant_sessions.update_one({"id": sid}, {"$set": {"updated_at": now_iso()}})
+        yield f"data: {json.dumps({'type': 'agent_status', 'status': 'Task complete', 'step': 12, 'max_steps': 12, 'done': True})}\n\n"
         yield f"data: {json.dumps({'type': 'done'})}\n\n"
 
     return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
