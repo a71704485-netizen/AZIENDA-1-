@@ -23212,7 +23212,7 @@ async def import_customers(body: ImportIn, user=Depends(get_current_user)):
 
 # ---------------- AI Business Assistant ----------------
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3.5:4b")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:3b")
 
 
 async def _ollama_stream_events(response):
