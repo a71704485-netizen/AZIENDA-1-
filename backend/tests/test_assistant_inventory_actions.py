@@ -167,6 +167,40 @@ def test_local_assistant_rejects_tools_outside_allowlist(monkeypatch):
     assert asyncio.run(call()) == 400
 
 
+def test_local_assistant_fast_route_combines_prepare_and_tool(monkeypatch):
+    calls = []
+
+    async def prepare(body, user):
+        calls.append(("prepare", body.message, user["id"]))
+        return {"session_id": "session-1"}
+
+    async def tool(body, user):
+        calls.append(("tool", body.session_id, body.name, body.arguments, user["id"]))
+        return {"result": {"stock": []}, "events": []}
+
+    monkeypatch.setattr(server, "assistant_local_prepare", prepare)
+    monkeypatch.setattr(server, "assistant_local_tool", tool)
+
+    result = asyncio.run(server.assistant_local_fast(
+        server.AssistantLocalFastIn(
+            message="mostra stock foam 910x100",
+            name="search_stock",
+            arguments={"query": "foam 910x100"},
+        ),
+        {"id": "owner-1"},
+    ))
+
+    assert result == {
+        "session_id": "session-1",
+        "result": {"stock": []},
+        "events": [],
+    }
+    assert calls == [
+        ("prepare", "mostra stock foam 910x100", "owner-1"),
+        ("tool", "session-1", "search_stock", {"query": "foam 910x100"}, "owner-1"),
+    ]
+
+
 def test_assistant_stock_movement_does_not_require_user_reason(monkeypatch):
     actions = AssistantActions()
 

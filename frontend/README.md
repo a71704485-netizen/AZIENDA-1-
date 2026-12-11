@@ -22,7 +22,9 @@ URL in browser assets.
 
 The AI Agent calls Ollama from the user's browser at `http://127.0.0.1:11434`; ERP context and tool execution remain behind the authenticated backend. Install the selected model locally and allow only the exact HTTPS origin of the deployed app with Ollama's `OLLAMA_ORIGINS` setting. On macOS, set that variable for the Ollama desktop app, quit and reopen Ollama, then reload the ERP page. Keep Ollama bound to loopback; do not expose port `11434` to the network or use a wildcard origin.
 
-Common greetings, latest-record lookups, today's financial lists and clearly formatted expense proposals use a deterministic fast path without local model inference. Other free-form requests continue through the local model; all ERP write proposals still require explicit confirmation.
+Common greetings, latest-record lookups, today's financial lists, clearly formatted expense proposals, explicit product-price lookups, and size-specific stock requests use a deterministic fast path without local model inference. Adding a product and changing stock quantities still create ERP proposals and require explicit confirmation. Fast-path requests combine session preparation and tool execution into one backend round trip; refreshing the conversation list does not delay the reply.
+
+The browser asks Ollama to keep the selected model loaded for 30 minutes after its last request. This helps avoid model reload delays after short pauses, at the cost of keeping the model's memory allocated.
 
 ## Scripts
 

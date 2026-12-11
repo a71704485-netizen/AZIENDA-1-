@@ -24408,6 +24408,11 @@ class AssistantLocalPrepareIn(BaseModel):
     voice_mode: bool = False
 
 
+class AssistantLocalFastIn(AssistantLocalPrepareIn):
+    name: Optional[str] = None
+    arguments: Dict[str, Any] = Field(default_factory=dict)
+
+
 class AssistantLocalToolIn(BaseModel):
     session_id: str
     name: str
@@ -24548,6 +24553,31 @@ async def assistant_local_tool(body: AssistantLocalToolIn, user=Depends(get_curr
         raise HTTPException(400, "Unsupported assistant tool")
 
     return json.loads(json.dumps({"result": result, "events": events}, default=str))
+
+
+@api.post("/assistant/local/fast")
+async def assistant_local_fast(body: AssistantLocalFastIn, user=Depends(get_current_user)):
+    if body.name and body.name not in ASSISTANT_DATA_TOOL_NAMES | ASSISTANT_ACTION_TOOL_NAMES:
+        raise HTTPException(400, "Unsupported assistant tool")
+    prepared = await assistant_local_prepare(
+        AssistantLocalPrepareIn(
+            message=body.message,
+            session_id=body.session_id,
+            voice_mode=body.voice_mode,
+        ),
+        user,
+    )
+    result = {"result": None, "events": []}
+    if body.name:
+        result = await assistant_local_tool(
+            AssistantLocalToolIn(
+                session_id=prepared["session_id"],
+                name=body.name,
+                arguments=body.arguments,
+            ),
+            user,
+        )
+    return {"session_id": prepared["session_id"], **result}
 
 
 @api.post("/assistant/local/complete")

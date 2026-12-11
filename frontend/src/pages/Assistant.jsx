@@ -8,7 +8,10 @@ import { Sparkles, Send, Plus, Trash2, MessageSquare, Mic, X, LoaderCircle, Squa
 import { listViewState, loadListRequest } from "@/lib/listRequest.mjs";
 import { downloadAssistantReportPdf } from "@/lib/assistantReportPdf.mjs";
 import { selectAssistantLocalTools } from "@/lib/assistantLocalTools.mjs";
-import { detectAssistantFastPath, formatAssistantFastRecord } from "@/lib/assistantFastPath.mjs";
+import {
+  detectAssistantFastPath,
+  formatAssistantFastPathResult,
+} from "@/lib/assistantFastPath.mjs";
 
 const SUGGESTIONS = ["Who owes me money right now?", "Create an invoice", "Calculate this week's salaries", "Export a stock report to PDF"];
 const AGENT_SKILLS = [
@@ -46,6 +49,7 @@ async function streamLocalOllama(messages, tools, onDelta, signal) {
         temperature: 0.2,
         max_tokens: 256,
         stream: true,
+        keep_alive: "30m",
       }),
     });
   } catch (error) {
@@ -1013,11 +1017,37 @@ export default function Assistant() {
     let assistantReply = "";
     try {
       invalidateGetCache();
-      const prepared = await api.post("/assistant/local/prepare", {
-        message: msg,
-        session_id: sid,
-        voice_mode: voice,
-      });
+      const fastPath = detectAssistantFastPath(msg);
+      let prepared;
+      let fastToolResult;
+      if (fastPath) {
+        setAgentStatus({ status: "Fast ERP lookup", step: 1, maxSteps: 1 });
+        const toolName = fastPath.tool || ({
+          create_expense: "create_expense",
+          create_stock: "create_stock",
+          show_record: "show_erp_record",
+          stock_target: "search_stock",
+        }[fastPath.type]);
+        const fast = await api.post("/assistant/local/fast", {
+          message: msg,
+          session_id: sid,
+          voice_mode: voice,
+          ...(toolName ? {
+            name: toolName,
+            arguments: fastPath.type === "stock_target"
+              ? { query: fastPath.arguments.product }
+              : fastPath.arguments,
+          } : {}),
+        });
+        prepared = { session_id: fast.session_id, messages: [], tools: [] };
+        fastToolResult = fast;
+      } else {
+        prepared = await api.post("/assistant/local/prepare", {
+          message: msg,
+          session_id: sid,
+          voice_mode: voice,
+        });
+      }
       setSid(prepared.session_id);
       preparedSessionId = prepared.session_id;
       const conversation = prepared.messages;
@@ -1050,31 +1080,64 @@ export default function Assistant() {
         }
       };
 
-      const fastPath = detectAssistantFastPath(msg);
       if (fastPath) {
-        setAgentStatus({ status: "Fast ERP lookup", step: 1, maxSteps: 1 });
         if (fastPath.type === "greeting") {
           assistantReply = /^(hi|hello|hey)\b/i.test(msg.trim()) ? "Hello." : "Ciao.";
           spokenReply = assistantReply;
           append(assistantReply);
         } else {
-          const toolName = fastPath.type === "create_expense"
-            ? "create_expense"
-            : "show_erp_record";
-          const toolResult = await api.post("/assistant/local/tool", {
-            session_id: prepared.session_id,
-            name: toolName,
-            arguments: fastPath.arguments,
-          });
+          let toolResult = fastToolResult;
           toolResult.events.forEach(applyToolEvent);
+          if (fastPath.type === "stock_target") {
+            const normalizeStockText = (value) => String(value || "")
+              .toLocaleLowerCase("it-IT")
+              .replace(/\s+/g, "")
+              .replace("×", "x");
+            const searchError = typeof toolResult.result === "string"
+              ? toolResult.result
+              : "";
+            const matches = (toolResult.result?.stock || []).filter((item) =>
+              normalizeStockText(item.product) === normalizeStockText(fastPath.arguments.product)
+              && normalizeStockText(item.size) === normalizeStockText(fastPath.arguments.size)
+            );
+            if (searchError) {
+              assistantReply = searchError;
+              spokenReply = assistantReply;
+              append(assistantReply);
+            } else if (matches.length !== 1) {
+              assistantReply = matches.length
+                ? "Ho trovato più prodotti con lo stesso nome e misura: specifica quale intendi."
+                : `Non ho trovato ${fastPath.arguments.product} ${fastPath.arguments.size} nello stock.`;
+              spokenReply = assistantReply;
+              append(assistantReply);
+            } else {
+              const stock = matches[0];
+              const difference = fastPath.arguments.target_quantity - Number(stock.current || 0);
+              if (difference === 0) {
+                assistantReply = `${stock.product} ${stock.size} è già a ${stock.current}.`;
+                spokenReply = assistantReply;
+                append(assistantReply);
+              } else {
+                toolResult = await api.post("/assistant/local/tool", {
+                  session_id: prepared.session_id,
+                  name: "stock_movement",
+                  arguments: {
+                    stock_id: stock.id,
+                    type: difference > 0 ? "adjustment_in" : "adjustment_out",
+                    quantity: Math.abs(difference),
+                  },
+                });
+                toolResult.events.forEach(applyToolEvent);
+              }
+            }
+          }
           const pendingAction = toolResult.events.find((event) => event.type === "pending_action");
           if (pendingAction) {
             assistantReply = `ERP action ready for confirmation:\n${pendingAction.summary}`;
             spokenReply = `Azione pronta per la conferma: ${pendingAction.summary}.`;
-          } else {
-            assistantReply = fastPath.type === "show_record"
-              ? formatAssistantFastRecord(toolResult.result) || String(toolResult.result)
-              : String(toolResult.result);
+          } else if (!assistantReply) {
+            assistantReply = formatAssistantFastPathResult(fastPath, toolResult.result)
+              || String(toolResult.result);
             spokenReply = assistantReply;
             append(assistantReply);
           }
@@ -1144,7 +1207,7 @@ export default function Assistant() {
         content: assistantReply,
       });
       setAgentStatus({ status: "Task complete", step: MAX_LOCAL_TOOL_ROUNDS, maxSteps: MAX_LOCAL_TOOL_ROUNDS, done: true });
-      await loadSessions({ showLoading: false });
+      void loadSessions({ showLoading: false });
       if (voice && voiceModeRef.current) {
         busyRef.current = false;
         setBusy(false);
@@ -1162,7 +1225,7 @@ export default function Assistant() {
               session_id: preparedSessionId,
               content: assistantReply,
             });
-            await loadSessions({ showLoading: false });
+            void loadSessions({ showLoading: false });
           } catch (saveError) {
             toast.error(`Risposta interrotta, ma non salvata: ${apiError(saveError)}`);
           }

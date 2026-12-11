@@ -39,6 +39,92 @@ function parseExpense(query) {
   return { type: "create_expense", arguments: { description, amount } };
 }
 
+function findProductAndSize(query, prefixPattern) {
+  const sizeMatch = /\b\d{2,4}\s*[x×]\s*\d{2,4}\b/.exec(query);
+  if (!sizeMatch) return null;
+  const product = query
+    .slice(0, sizeMatch.index)
+    .replace(prefixPattern, "")
+    .replace(/\s+(?:in\s+)?(?:entrambe le zone|both zones|zona [12]|zone [12])\s*$/, "")
+    .replace(/[\s,;:.-]+$/, "")
+    .trim();
+  if (!product) return null;
+  return {
+    product,
+    size: sizeMatch[0].replace(/\s+/g, "").replace("×", "x"),
+  };
+}
+
+function parsePrice(query) {
+  if (!/\b(prezzo|prezzi|price|cost|costo)\b/.test(query)) return null;
+  const product = findProductAndSize(
+    query,
+    /^(?:(?:mostra(?:mi)?|visualizza|dimmi)\s+)?(?:(?:qual e|quanto costa)\s+)?(?:il\s+)?(?:prezzo|prezzi|price|cost|costo)(?:\s+(?:di|del|della|of|for|per))?\s+/,
+  );
+  if (!product) return null;
+  const priceArguments = { category: product.product, size: product.size };
+
+  if (/\b(entrambe le zone|both zones|zone 1 e 2|zone 1 and 2)\b/.test(query)) {
+    return { type: "price_lookup", tool: "get_prices_both_zones", arguments: priceArguments };
+  }
+  const zone = query.match(/\b(?:zona|zone)\s*([12])\b/);
+  if (!zone) return null;
+  return {
+    type: "price_lookup",
+    tool: "get_price",
+    arguments: { ...priceArguments, zone: Number(zone[1]) },
+  };
+}
+
+function parseStock(query) {
+  const targetMatch = query.match(
+    /^(?:(?:cambia|modifica|imposta|porta|set|update|change)\s+)?(?:(?:la|il)\s+)?(?:quantita|giacenza|stock)\s+(?:di|del|for|of)?\s*(.+?)\s+(?:a|to|at)\s+(\d+(?:[.,]\d+)?)$/,
+  );
+  if (targetMatch) {
+    const item = findProductAndSize(
+      targetMatch[1].replace(/^(?:stock|magazzino)\s+/, ""),
+      /^/,
+    );
+    const target = Number(targetMatch[2].replace(",", "."));
+    if (item && Number.isFinite(target) && target >= 0) {
+      return {
+        type: "stock_target",
+        arguments: { ...item, target_quantity: target },
+      };
+    }
+  }
+
+  const hasSize = /\b\d{2,4}\s*[x×]\s*\d{2,4}\b/.test(query);
+  if (!hasSize || !/\b(stock|magazzino|giacenza|quantita|quantity|prodotto|product)\b/.test(query)) {
+    return null;
+  }
+
+  const addProduct = /\b(aggiungi|crea|inserisci|add|create)\b/.test(query)
+    && /\b(nuov[oa]?|new|prodotto|product|stock)\b/.test(query);
+  if (addProduct) {
+    const item = findProductAndSize(
+      query,
+      /^(?:(?:aggiungi|crea|inserisci|add|create)\s+)(?:(?:un[oa]?\s+)?(?:nuov[oa]?\s+)?|new\s+)?(?:(?:prodotto|product|stock)\s+)?/,
+    );
+    if (item) return { type: "create_stock", tool: "create_stock", arguments: item };
+  }
+
+  if (/\b(mostra|mostrami|visualizza|cerca|trova|show|find|search|quanto)\b/.test(query)) {
+    const item = findProductAndSize(
+      query,
+      /^(?:(?:mostra(?:mi)?|visualizza|cerca|trova|show|find|search|quanto)\s+)?(?:(?:la|il)\s+)?(?:quantita|quantity|giacenza|stock|magazzino|prodotto|product)(?:\s+(?:di|del|della|for|of))?\s+/,
+    );
+    if (item) {
+      return {
+        type: "stock_lookup",
+        tool: "search_stock",
+        arguments: { query: `${item.product} ${item.size}` },
+      };
+    }
+  }
+  return null;
+}
+
 function parseRecord(query) {
   const request = /\b(mostra|mostrami|visualizza|show|display|latest|last|ultimo|ultima|tutte|tutti|all)\b/.test(query);
   if (!request) return null;
@@ -85,7 +171,7 @@ function parseRecord(query) {
 export function detectAssistantFastPath(message) {
   const query = normalizeText(message);
   if (isGreeting(query)) return { type: "greeting" };
-  return parseExpense(query) || parseRecord(query);
+  return parseExpense(query) || parsePrice(query) || parseStock(query) || parseRecord(query);
 }
 
 function money(value) {
@@ -148,4 +234,28 @@ export function formatAssistantFastRecord(result) {
     return `${title} (${record.records.length})${total}\n${rows.join("\n")}`;
   }
   return formatOneRecord(payload.resource, record);
+}
+
+export function formatAssistantFastPathResult(fastPath, result) {
+  if (typeof result === "string") return result;
+  if (fastPath.type === "show_record") {
+    return formatAssistantFastRecord(result);
+  }
+  if (fastPath.type === "price_lookup") {
+    const zonePrice = (label, price) => price?.price == null
+      ? `${label}: prezzo non configurato${price?.reason ? ` (${price.reason})` : ""}`
+      : `${label}: ${money(price.price)}`;
+    if (fastPath.tool === "get_prices_both_zones") {
+      return `${result.category} ${result.size}\n${zonePrice("Zona 1", result.zone_1)}\n${zonePrice("Zona 2", result.zone_2)}`;
+    }
+    return `${result.category} ${result.size} — ${zonePrice(`Zona ${fastPath.arguments.zone}`, result)}`;
+  }
+  if (fastPath.type === "stock_lookup") {
+    const stock = result?.stock || [];
+    if (!stock.length) return "Non ho trovato questo prodotto nello stock.";
+    return stock.slice(0, 10).map((item) =>
+      `${item.product} ${item.size}: ${item.current} disponibili (soglia ${item.minimum}).`
+    ).join("\n");
+  }
+  return "";
 }
