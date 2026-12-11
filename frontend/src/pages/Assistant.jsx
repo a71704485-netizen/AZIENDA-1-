@@ -8,6 +8,7 @@ import { Sparkles, Send, Plus, Trash2, MessageSquare, Mic, X, LoaderCircle, Squa
 import { listViewState, loadListRequest } from "@/lib/listRequest.mjs";
 import { downloadAssistantReportPdf } from "@/lib/assistantReportPdf.mjs";
 import { selectAssistantLocalTools } from "@/lib/assistantLocalTools.mjs";
+import { detectAssistantFastPath, formatAssistantFastRecord } from "@/lib/assistantFastPath.mjs";
 
 const SUGGESTIONS = ["Who owes me money right now?", "Create an invoice", "Calculate this week's salaries", "Export a stock report to PDF"];
 const AGENT_SKILLS = [
@@ -1049,48 +1050,79 @@ export default function Assistant() {
         }
       };
 
-      for (let step = 1; step <= MAX_LOCAL_TOOL_ROUNDS; step += 1) {
-        setAgentStatus({ status: "Analyzing the request", step, maxSteps: MAX_LOCAL_TOOL_ROUNDS });
-        const toolCalls = await streamLocalOllama(conversation, tools, (delta) => {
-          append(delta);
-          assistantReply += delta;
-          spokenReply += delta;
-        }, controller.signal);
-        if (!toolCalls.length) break;
-        if (step === MAX_LOCAL_TOOL_ROUNDS) needsFinalResponse = true;
-        conversation.push({
-          role: "assistant",
-          content: null,
-          tool_calls: toolCalls.map((call) => ({
-            ...call,
-            function: {
-              ...call.function,
-              arguments: JSON.stringify(call.function.arguments),
-            },
-          })),
-        });
-        for (const call of toolCalls) {
-          if (controller.signal.aborted) {
-            throw new DOMException("Generation stopped", "AbortError");
-          }
-          const toolName = call.function.name;
-          setAgentStatus({
-            status: "Working through the ERP task",
-            step,
-            maxSteps: MAX_LOCAL_TOOL_ROUNDS,
-            tool: toolName,
-          });
+      const fastPath = detectAssistantFastPath(msg);
+      if (fastPath) {
+        setAgentStatus({ status: "Fast ERP lookup", step: 1, maxSteps: 1 });
+        if (fastPath.type === "greeting") {
+          assistantReply = /^(hi|hello|hey)\b/i.test(msg.trim()) ? "Hello." : "Ciao.";
+          spokenReply = assistantReply;
+          append(assistantReply);
+        } else {
+          const toolName = fastPath.type === "create_expense"
+            ? "create_expense"
+            : "show_erp_record";
           const toolResult = await api.post("/assistant/local/tool", {
             session_id: prepared.session_id,
             name: toolName,
-            arguments: call.function.arguments,
+            arguments: fastPath.arguments,
           });
           toolResult.events.forEach(applyToolEvent);
+          const pendingAction = toolResult.events.find((event) => event.type === "pending_action");
+          if (pendingAction) {
+            assistantReply = `ERP action ready for confirmation:\n${pendingAction.summary}`;
+            spokenReply = `Azione pronta per la conferma: ${pendingAction.summary}.`;
+          } else {
+            assistantReply = fastPath.type === "show_record"
+              ? formatAssistantFastRecord(toolResult.result) || String(toolResult.result)
+              : String(toolResult.result);
+            spokenReply = assistantReply;
+            append(assistantReply);
+          }
+        }
+      } else {
+        for (let step = 1; step <= MAX_LOCAL_TOOL_ROUNDS; step += 1) {
+          setAgentStatus({ status: "Analyzing the request", step, maxSteps: MAX_LOCAL_TOOL_ROUNDS });
+          const toolCalls = await streamLocalOllama(conversation, tools, (delta) => {
+            append(delta);
+            assistantReply += delta;
+            spokenReply += delta;
+          }, controller.signal);
+          if (!toolCalls.length) break;
+          if (step === MAX_LOCAL_TOOL_ROUNDS) needsFinalResponse = true;
           conversation.push({
-            role: "tool",
-            tool_call_id: call.id,
-            content: JSON.stringify({ result: toolResult.result }),
+            role: "assistant",
+            content: null,
+            tool_calls: toolCalls.map((call) => ({
+              ...call,
+              function: {
+                ...call.function,
+                arguments: JSON.stringify(call.function.arguments),
+              },
+            })),
           });
+          for (const call of toolCalls) {
+            if (controller.signal.aborted) {
+              throw new DOMException("Generation stopped", "AbortError");
+            }
+            const toolName = call.function.name;
+            setAgentStatus({
+              status: "Working through the ERP task",
+              step,
+              maxSteps: MAX_LOCAL_TOOL_ROUNDS,
+              tool: toolName,
+            });
+            const toolResult = await api.post("/assistant/local/tool", {
+              session_id: prepared.session_id,
+              name: toolName,
+              arguments: call.function.arguments,
+            });
+            toolResult.events.forEach(applyToolEvent);
+            conversation.push({
+              role: "tool",
+              tool_call_id: call.id,
+              content: JSON.stringify({ result: toolResult.result }),
+            });
+          }
         }
       }
 
