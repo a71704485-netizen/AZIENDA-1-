@@ -70,6 +70,8 @@ from backup_service import (
     scheduled_backup_loop,
     verify_snapshot_object,
 )
+from assistant_provider import AssistantProviderError, ensure_assistant_provider_configured, stream_assistant_completion
+from assistant_tools import assistant_tools_for_user, validate_assistant_tool_call
 
 mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
@@ -536,6 +538,7 @@ def enforce_superiqfoam_read_only(request, user):
             "/api/auth/switch-company",
             "/api/auth/logout",
             "/api/auth/device",
+            "/api/assistant/chat",
         }
         and not request.url.path.startswith(("/api/notifications/", "/api/assistant/sessions"))
     ):
@@ -652,6 +655,8 @@ def enforce_worker_api_access(request, user):
         return
     path = request.url.path.removeprefix("/api/").strip("/")
     method = request.method.upper()
+    if path == "assistant/chat" and method == "POST":
+        return
     allowed = set(user.get("worker_allowed_sections") or [])
     write_permission = worker_write_permission(user, request.url.path, method)
     if write_permission and write_permission[2] == "deny":
@@ -19128,166 +19133,167 @@ async def import_customers(body: ImportIn, user=Depends(get_current_user)):
         ob_created += 1
     return {"customers_created": created, "customers_reused": reused, "opening_balances_created": ob_created, "opening_balances_skipped": ob_skipped}
 
-# ---------------- AI Business Assistant ----------------
-ASSISTANT_MODEL = ("openai", "gpt-5.2")
-SEARCH_MODEL = ("gemini", "gemini-3-flash-preview")
-
-async def web_search(query):
-    from emergentintegrations.llm.chat import LlmChat, UserMessage
-    c = LlmChat(api_key=os.environ["EMERGENT_LLM_KEY"], session_id=new_id(),
-                system_message=f"Today is {today_str()} (Africa/Johannesburg). Search the web, answer factually and concisely, and list the source URLs you used.").with_model(*SEARCH_MODEL).with_tools([{"googleSearch": {}}])
-    return await c.send_message(UserMessage(text=query))
-
-WEB_TOOL = [{"type": "function", "function": {"name": "web_search", "description": "Search the live web for current/general information (fuel prices, news, weather, regulations, suppliers...). Returns an answer with source URLs.",
-             "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}}]
-
-async def business_snapshot(user):
-    dash = await dashboard(user=user)
-    week, month = period_starts()
-    invs, costs, order_records, vrecs, driver_records, vehicles, spare_parts = await asyncio.gather(
-        listall("invoices", {"archived": {"$ne": True}}, sort=("date", -1)),
-        cost_ledger(month),
-        listall("orders", {"archived": {"$ne": True}}),
-        listall("vehicle_records"),
-        listall("drivers"),
-        listall("vehicles"),
-        listall("spareparts", {"status": "to_buy"}),
-    )
-    for i in invs:
-        i["status"] = derive_status(i)
-    open_inv = [{"number": i.get("number"), "customer": i.get("customer_name"), "date": i.get("date"), "due": i.get("due_date"),
-                 "total": i.get("total"), "outstanding": i.get("outstanding"), "status": i["status"]}
-                for i in invs if i["status"] in ("issued", "partially_paid", "overdue")]
-    debtors = {}
-    for i in open_inv:
-        debtors[i["customer"]] = r2(D(debtors.get(i["customer"], 0)) + D(i["outstanding"]))
-    orders = [{"ref": o.get("reference"), "customer": o.get("customer_name"), "destination": o.get("destination"), "products": o.get("products"),
-               "priority": o.get("priority"), "status": o.get("status"), "ship_date": o.get("expected_ship_date")}
-              for o in order_records if o.get("status") in OPEN_ORDER_STATUSES]
-    drivers = {d["id"]: d["name"] for d in driver_records}
-    return {
-        "today": today_str(), "timezone": "Africa/Johannesburg", "currency": "ZAR",
-        "totals": {
-            "total_invoiced": dash["total_invoiced_all_time"],
-            **{k: dash[k] for k in ("payments_received", "outstanding", "overdue", "finished_stock")},
-        },
-        "week": dash["week_profit"], "month": dash["month_profit"], "week_start": week, "month_start": month,
-        "debtors_outstanding": dict(sorted(debtors.items(), key=lambda x: -x[1])),
-        "open_invoices": open_inv[:60],
-        "stock": [{"product": s["product"], "size": s["size"], "current": s["current"], "minimum": s.get("threshold")} for s in dash["current_stock"]],
-        "low_stock": [{"product": s["product"], "size": s["size"], "current": s["current"], "minimum": s.get("threshold")} for s in dash["low_stock"]],
-        "production": {"resting": len(dash["resting"]), "ready_for_cutting": [p.get("block_ref") for p in dash["ready_cutting"]]},
-        "open_orders": orders[:40],
-        "upcoming_deliveries": [{"ref": d.get("reference"), "customer": d.get("customer_name"), "destination": d.get("destination"),
-                                 "status": d.get("status"), "driver": drivers.get(d.get("driver_id"), ""), "planned": d.get("planned_departure")} for d in dash["upcoming_deliveries"]],
-        "attendance_today": dash["attendance_today"],
-        "expenses_this_month": [{"date": c["date"], "description": c["description"], "category": c["category"], "amount": c["amount"]} for c in costs][:80],
-        "fleet": [{"name": v["name"], "type": v.get("vtype"), "length": v.get("length"), "available": v.get("available"),
-                   "pending_work": len([r for r in vrecs if r.get("vehicle_id") == v["id"] and r.get("status") in ("Needed", "Scheduled", "In Progress")])}
-                  for v in vehicles],
-        "spare_parts_to_buy": [{"name": p["name"], "qty": p.get("quantity")} for p in spare_parts],
-    }
-
-ASSISTANT_RULES = """You are the business assistant for SUPER IQ-FOAM, a foam mattress manufacturer and wholesaler in Kokstad, KwaZulu-Natal, South Africa.
-
-STRICT OPERATING RULES
-1) Answer only using the ERP business data provided below. Do not invent business facts, customer names, numbers, dates, prices, statuses, or stock levels.
-2) If the answer is not in the ERP data, say exactly that. Do not guess. Suggest the page or record where the owner can verify it.
-3) For non-business / general questions (weather, fuel prices, news, current market, regulations, suppliers, general advice, personal questions, unrelated topics), respond: "This is outside the ERP data. I can help with business questions only." You may use web search only for genuine current-events or general business info that is relevant to the factory/business. If you do use web search, you MUST end with a "Sources:" list of URLs.
-4) Keep answers concise, practical and business-focused. Prefer short bullets, brief summary tables, and action-led responses.
-5) Always use South African Rand formatting, e.g. R 1,234.56.
-6) If discussing profit, explain that total invoiced is not the same as collected revenue. Estimated result = payments received minus recorded expenses, Buyings, calculated salaries, and accepted GRV costs; note that it is an estimate based on records in the ERP.
-7) You cannot create, edit, delete, or change data. You can only explain what exists and tell the user which ERP page to use for the action.
-8) If the user asks for a number but the ERP does not contain it, say: "I don't have enough data in the ERP to confirm this." Do not answer from memory.
-9) If the question is ambiguous, ask one short clarifying question instead of guessing.
-10) The assistant should behave like a disciplined operations analyst for the business, not like a general chatbot.
-
-RESPONSE FORMAT
-- Start with the direct answer in 1 sentence.
-- Then add a short bullet list with the relevant facts.
-- If needed, finish with a "Next step:" suggestion pointing to the ERP page or record to check.
-- If no answer exists in ERP, finish with: "I don't have enough data in the ERP to confirm this."
-
-BUSINESS DATA:
+# ---------------- Read-only AI Business Assistant ----------------
+ASSISTANT_RULES = """You are an ERP assistant. Answer in the language used by the user.
+Only use ERP facts returned by registered read-only search tools. Never invent names,
+dates, amounts, statuses, stock levels, or production facts. The authenticated user's
+active company and permissions are enforced by the backend.
+You may only read ERP information. You must not create, edit, delete, approve, or propose
+changing ERP data. If asked to change data, say that this assistant is read-only.
 """
 
+class AssistantHistoryMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(max_length=4000)
+
 class AssistantIn(BaseModel):
-    message: str
-    session_id: Optional[str] = None
+    message: str = Field(min_length=1, max_length=4000)
+    history: List[AssistantHistoryMessage] = Field(default_factory=list, max_length=12)
+    session_id: Optional[str] = Field(default=None, max_length=80)
+
+def _assistant_event(event_type, **payload):
+    return f"data: {json.dumps({'type': event_type, **payload}, ensure_ascii=False, default=str)}\n\n"
+
+def _assistant_text_matches(query, *values):
+    if not query:
+        return True
+    content = " ".join(str(value or "") for value in values).casefold()
+    return query.casefold() in content
+
+async def _assistant_search_customers(query, user):
+    result = await get_customers(page=1, page_size=20, q=query, user=user)
+    fields = ("id", "name", "client_number", "phone", "email", "city", "active")
+    return {"total": result["total"], "items": [{key: row.get(key) for key in fields} for row in result["items"]]}
+
+async def _assistant_search_invoices(query, invoice_type, user):
+    result = await get_invoices(express=invoice_type == "express", page=1, page_size=20, q=query, user=user)
+    fields = ("number","customer_name","date","due_date","total","amount_paid","outstanding","status","zone")
+    return {"total": result["total"], "items": [{key: row.get(key) for key in fields} for row in result["items"]]}
+
+async def _assistant_search_payments(query, invoice_type, user):
+    express = invoice_type == "express"
+    invoice_filter = {"invoice_type": "express"} if express else {"invoice_type": {"$ne": "express"}}
+    invoices = await db.invoices.find({**invoice_filter, "archived": {"$ne": True}}, {"_id":0,"id":1,"number":1,"customer_name":1}).to_list(5000)
+    invoice_by_id = {row["id"]: row for row in invoices}
+    records = await db.payments.find({
+        "archived":{"$ne":True},
+        "reversed":{"$ne":True},
+        "$or":[
+            {"invoice_id":{"$in":list(invoice_by_id)}},
+            {"other_balance_payment":True,"express":express},
+            {"advance_payment":True,"express":express},
+        ],
+    }, {"_id":0,"invoice_id":1,"date":1,"customer_name":1,"invoice_number":1,"amount":1,"method":1,"reference":1,"express":1}).sort("created_at",-1).to_list(1000)
+    items=[]
+    fields=("date","customer_name","invoice_number","amount","method","reference")
+    for row in records:
+        invoice=invoice_by_id.get(row.get("invoice_id"))
+        if row.get("invoice_id") and not invoice:
+            continue
+        item={"date":row.get("date"),"customer_name":row.get("customer_name") or (invoice or {}).get("customer_name"),"invoice_number":row.get("invoice_number") or (invoice or {}).get("number"),"amount":row.get("amount"),"method":row.get("method"),"reference":row.get("reference")}
+        if _assistant_text_matches(query, *(item.get(key) for key in fields)):
+            items.append(item)
+        if len(items)==20:
+            break
+    return {"items":items}
+
+async def _assistant_search_orders(query, user):
+    result = await get_orders(page=1, page_size=20, q=query, user=user)
+    fields=("reference","invoice_number","customer_name","destination","products","priority","status","expected_ship_date","created_at")
+    return {"total":result["total"],"items":[{key:row.get(key) for key in fields} for row in result["items"]]}
+
+async def _assistant_search_expenses(query, user):
+    expenses=await get_expenses(user=user)
+    fields=("date","category","description","amount","payment_method","reference")
+    items=[{key:r.get(key) for key in fields} for r in expenses if not r.get("voided") and not r.get("archived") and _assistant_text_matches(query,*(r.get(key) for key in fields))]
+    return {"items":items[:20]}
+
+async def _assistant_search_stock(query, user):
+    stock=await get_stock(user=user)
+    items=[]
+    for r in stock:
+        item={"product":r.get("product"),"size":r.get("size"),"current":r.get("current"),"minimum":r.get("low_stock_threshold",r.get("threshold")),"low_stock":r.get("low_stock")}
+        if _assistant_text_matches(query,item["product"],item["size"]):
+            items.append(item)
+        if len(items)==20:
+            break
+    return {"items":items}
+
+async def _assistant_search_production(query, user):
+    records=await get_production(user=user)
+    fields=("id","block_ref","block","product","size","date","status","quantity","pieces","created_at")
+    items=[{key:r.get(key) for key in fields if key in r} for r in records if _assistant_text_matches(query,*(r.get(key) for key in fields))]
+    return {"items":items[:20]}
+
+async def _run_assistant_tool(name, arguments, user):
+    normalized=validate_assistant_tool_call(user,worker_restrictions_apply(user),name,arguments)
+    query=normalized["query"]
+    if name=="search_customers": return await _assistant_search_customers(query,user)
+    if name=="search_invoices": return await _assistant_search_invoices(query,normalized["invoice_type"],user)
+    if name=="search_payments": return await _assistant_search_payments(query,normalized["invoice_type"],user)
+    if name=="search_orders": return await _assistant_search_orders(query,user)
+    if name=="search_expenses": return await _assistant_search_expenses(query,user)
+    if name=="search_stock": return await _assistant_search_stock(query,user)
+    if name=="search_production": return await _assistant_search_production(query,user)
+    raise ValueError("The requested ERP data is not available.")
 
 @api.get("/assistant/sessions")
 async def assistant_sessions(user=Depends(get_current_user)):
-    return await db.assistant_sessions.find({"user_id": user["id"]}, {"_id": 0}).sort("updated_at", -1).to_list(100)
+    return []
 
 @api.get("/assistant/sessions/{sid}")
 async def assistant_session(sid: str, user=Depends(get_current_user)):
-    s = await db.assistant_sessions.find_one({"id": sid, "user_id": user["id"]}, {"_id": 0})
-    if not s:
-        raise HTTPException(404, "Conversation not found")
-    s["messages"] = await db.assistant_messages.find({"session_id": sid}, {"_id": 0}).sort("created_at", 1).to_list(500)
-    return s
+    raise HTTPException(410,"Assistant history is stored only in this browser.")
 
 @api.delete("/assistant/sessions/{sid}")
 async def assistant_delete(sid: str, user=Depends(get_current_user)):
-    await db.assistant_sessions.delete_one({"id": sid, "user_id": user["id"]})
-    await db.assistant_messages.delete_many({"session_id": sid})
-    return {"ok": True}
+    raise HTTPException(410,"Legacy assistant history cannot be changed here.")
 
 @api.post("/assistant/chat")
 async def assistant_chat(body: AssistantIn, user=Depends(get_current_user)):
-    text = body.message.strip()
+    text=body.message.strip()
     if not text:
-        raise HTTPException(400, "Message is empty")
-    sid = body.session_id
-    if sid and not await db.assistant_sessions.find_one({"id": sid, "user_id": user["id"]}):
-        raise HTTPException(404, "Conversation not found")
-    from emergentintegrations.llm.chat import LlmChat, UserMessage, TextDelta, StreamDone, ToolCallReady
-    if not sid:
-        sid = new_id()
-        await db.assistant_sessions.insert_one({"id": sid, "user_id": user["id"], "title": text[:60], "created_at": now_iso(), "updated_at": now_iso()})
-    history = await db.assistant_messages.find({"session_id": sid}, {"_id": 0}).sort("created_at", 1).to_list(40)
-    snapshot = await business_snapshot(user)
-    system = ASSISTANT_RULES + json.dumps(snapshot, default=str)
-    initial = [{"role": "system", "content": system}] + [{"role": m["role"], "content": m["content"]} for m in history]
-    await db.assistant_messages.insert_one({"id": new_id(), "session_id": sid, "role": "user", "content": text, "created_at": now_iso()})
-    chat = LlmChat(api_key=os.environ["EMERGENT_LLM_KEY"], session_id=sid, system_message=system, initial_messages=initial).with_model(*ASSISTANT_MODEL).with_tools(WEB_TOOL, tool_choice="auto")
+        raise HTTPException(400,"Message is empty")
+    ensure_assistant_provider_configured()
+    tools=assistant_tools_for_user(user,worker_restrictions_apply(user))
+    if not tools:
+        raise HTTPException(403,"No read-only ERP sections are available.")
+    sid=body.session_id or new_id()
+    messages=[{"role":"system","content":ASSISTANT_RULES}]
+    messages.extend({"role":item.role,"content":item.content} for item in body.history)
+    messages.append({"role":"user","content":text})
 
     async def gen():
-        yield f"data: {json.dumps({'type': 'session', 'session_id': sid})}\n\n"
-        parts = []
+        yield _assistant_event("session",session_id=sid)
         try:
-            msg = UserMessage(text=text)
-            for _ in range(4):
-                pending = []
-                async for ev in chat.stream_message(msg):
-                    if isinstance(ev, TextDelta):
-                        parts.append(ev.content)
-                        yield f"data: {json.dumps({'type': 'delta', 'content': ev.content})}\n\n"
-                    elif isinstance(ev, ToolCallReady):
-                        pending.append(ev.tool_call)
-                    elif isinstance(ev, StreamDone):
-                        break
-                if not pending:
+            for turn in range(4):
+                active_tools=tools if turn<3 else []
+                completion=None
+                async for event in stream_assistant_completion(messages,active_tools):
+                    if event["type"]=="delta":
+                        yield _assistant_event("delta",content=event["content"])
+                    elif event["type"]=="complete":
+                        completion=event
+                if completion is None:
+                    raise AssistantProviderError("Cloudflare did not complete the request.")
+                if not completion["tool_calls"]:
                     break
-                for tc in pending:
-                    q = (tc.arguments or {}).get("query", "")
-                    yield f"data: {json.dumps({'type': 'status', 'content': 'Searching the web: ' + q})}\n\n"
-                    try:
-                        res = await web_search(q)
-                    except Exception as e:
-                        res = f"Web search failed: {str(e)[:120]}"
-                    chat.add_tool_result(tc.id, json.dumps({"result": res}))
-                msg = None
-        except Exception as e:
-            logging.exception("assistant error")
-            yield f"data: {json.dumps({'type': 'error', 'message': 'The AI assistant is unavailable right now. ' + str(e)[:160]})}\n\n"
-        answer = "".join(parts)
-        if answer:
-            await db.assistant_messages.insert_one({"id": new_id(), "session_id": sid, "role": "assistant", "content": answer, "created_at": now_iso()})
-        await db.assistant_sessions.update_one({"id": sid}, {"$set": {"updated_at": now_iso()}})
-        yield f"data: {json.dumps({'type': 'done'})}\n\n"
-
-    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+                if not active_tools:
+                    raise AssistantProviderError("The assistant exceeded its read-only search limit.")
+                messages.append({"role":"assistant","content":completion["content"],"tool_calls":completion["tool_calls"]})
+                for call in completion["tool_calls"]:
+                    function=call["function"]
+                    yield _assistant_event("status",content="Searching authorized ERP records...")
+                    result=await _run_assistant_tool(function["name"],function["arguments"],user)
+                    messages.append({"role":"tool","tool_call_id":call["id"],"name":function["name"],"content":json.dumps(result,ensure_ascii=False,default=str)})
+            yield _assistant_event("done")
+        except AssistantProviderError as error:
+            yield _assistant_event("error",message=str(error))
+        except ValueError as error:
+            yield _assistant_event("error",message=str(error))
+        except HTTPException as error:
+            yield _assistant_event("error",message="ERP authorization failed." if error.status_code==403 else "ERP search failed.")
+    return StreamingResponse(gen(),media_type="text/event-stream",headers={"Cache-Control":"no-cache, no-store","X-Accel-Buffering":"no"})
 
 # ---------------- Audit ----------------
 @api.get("/audit")

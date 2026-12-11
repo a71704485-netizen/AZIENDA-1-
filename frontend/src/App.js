@@ -12,12 +12,14 @@ import { ArrowRight, Layers } from "lucide-react";
 import { api } from "@/lib/api";
 import { today, TZ } from "@/lib/format";
 import { createDailyReportPdf } from "@/lib/dailyReportPdf";
+import { userCanAccessAssistant } from "@/lib/navigation";
 
 const AuthCallback = lazy(() => import("@/pages/AuthCallback"));
 const Login = lazy(() => import("@/pages/Login"));
 const SharedInvoice = lazy(() => import("@/pages/SharedInvoice"));
 const SharedWarehouseReport = lazy(() => import("@/pages/SharedWarehouseReport"));
 const Dashboard = lazy(pageLoaders["/"]);
+const Assistant = lazy(pageLoaders["/assistant"]);
 const Customers = lazy(pageLoaders["/customers"]);
 const Suppliers = lazy(pageLoaders["/suppliers"]);
 const ClientPayments = lazy(pageLoaders["/client-payments"]);
@@ -199,7 +201,8 @@ function Protected({ children }) {
         : warehousePath === "production-chemical-balance" ? "warehouse-a"
         : ["A", "B", "C"].includes(warehousePath) ? `warehouse-${warehousePath.toLowerCase()}`
           : null;
-    const section = location.pathname.startsWith("/express-invoices") ? "express-invoices"
+    const section = location.pathname.startsWith("/assistant") ? "assistant"
+      : location.pathname.startsWith("/express-invoices") ? "express-invoices"
       : location.pathname.startsWith("/express-client-payments") ? "express-client-payments"
         : location.pathname.startsWith("/intercompany") ? "intercompany"
         : location.pathname.startsWith("/invoices") ? "invoices"
@@ -224,7 +227,12 @@ function Protected({ children }) {
     const hasMonthlySheetAccess = allowedSections.includes("superiqfoam-monthly-sheet")
       || (user.company_id === "superiqfoam"
         && allowedSections.some((section) => ["chemicals-quantity", "chemical-usage-log"].includes(section)));
-    if (!section || (section === "superiqfoam-monthly-sheet" ? !hasMonthlySheetAccess : !allowedSections.includes(section))) {
+    const hasSectionAccess = section === "assistant"
+      ? userCanAccessAssistant(user)
+      : section === "superiqfoam-monthly-sheet"
+        ? hasMonthlySheetAccess
+        : allowedSections.includes(section);
+    if (!section || !hasSectionAccess) {
       const landingPath = [
         ["express-invoices", "/express-invoices"],
         ["express-client-payments", "/express-client-payments"],
@@ -442,6 +450,7 @@ function AppRouter() {
           <Route path="/shared-warehouse-report/:token" element={<Suspense fallback={<RouteLoading />}><SharedWarehouseReport /></Suspense>} />
           <Route element={<Protected><Layout /></Protected>}>
             <Route path="/" element={<Dashboard />} />
+            <Route path="/assistant" element={<Assistant />} />
             <Route path="/customers" element={<Customers />} />
             <Route path="/suppliers" element={<Suppliers />} />
             <Route path="/client-payments" element={<ClientPayments />} />

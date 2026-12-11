@@ -1,0 +1,8 @@
+name = "super-iqfoam-ai-gateway"
+main = "src/index.js"
+compatibility_date = "2026-12-11"
+workers_dev = false
+[ai]
+binding = "AI"
+[vars]
+ZERO_COST_MODE = "disabled"

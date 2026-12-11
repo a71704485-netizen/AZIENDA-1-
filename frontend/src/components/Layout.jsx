@@ -11,7 +11,7 @@ import { api, apiError } from "@/lib/api";
 import { preloadPage } from "@/lib/pageLoaders";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { companyBrandName, companyProfileName, dedicatedCompanyDomain } from "@/lib/company";
-import { isSectionAvailableForCompany, navigationGroupsForCompany } from "@/lib/navigation";
+import { isSectionAvailableForCompany, navigationGroupsForCompany, userCanAccessAssistant } from "@/lib/navigation";
 
 function SidebarContent({ onNav, companyName, companyId, user, interfaceConfig }) {
   const reduceMotion = useReducedMotion();
@@ -30,7 +30,11 @@ function SidebarContent({ onNav, companyName, companyId, user, interfaceConfig }
       (item.section !== "settings" || (!user?.is_worker && user?.role !== "admin"))
       && (!user?.is_worker || !item.warehouseId || (user.warehouse_ids || []).includes(item.warehouseId))
       && (!item.globalOwnerOnly || (user?.is_primary_owner && user?.is_owner && !user?.is_worker))
-      && (!user?.is_worker || user.allowed_sections?.includes(item.section))
+      && (!user?.is_worker || (
+        item.section === "assistant"
+          ? userCanAccessAssistant(user)
+          : user.allowed_sections?.includes(item.section)
+      ))
       && (item.globalOwnerOnly || !hiddenSections.has(item.section))
     ).map((item) => ({
       ...item,

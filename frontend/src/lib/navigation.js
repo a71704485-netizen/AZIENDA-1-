@@ -2,12 +2,15 @@ import {
   LayoutDashboard, ContactRound, ReceiptText, Package, Factory, CalendarCheck,
   ShoppingBag, HandCoins, CarFront, Receipt, ChartNoAxesCombined, ShoppingCart,
   Building2, Handshake, Settings as Cog, ClipboardCheck,
-  Warehouse, Boxes, ClipboardList,
+  Warehouse, Boxes, ClipboardList, Bot,
 } from "lucide-react";
 
 export const NAV_GROUPS = [
   { id: "overview", label: "Overview", items: [
     { to: "/", label: "Dashboard", icon: LayoutDashboard, end: true, section: "dashboard" },
+  ] },
+  { id: "assistant", label: "Assistant", items: [
+    { to: "/assistant", label: "AI ERP Assistant", icon: Bot, section: "assistant" },
   ] },
   { id: "sales", label: "Sales", items: [
     { to: "/customers", label: "Customers", icon: ContactRound, section: "customers" },
@@ -54,6 +57,7 @@ export const NAV_GROUPS = [
 
 const IMRAAN_PLASTICS_SECTIONS = new Set([
   "dashboard",
+  "assistant",
   "invoices",
   "stock",
   "expenses",
@@ -67,6 +71,16 @@ const IMRAAN_PLASTICS_SECTIONS = new Set([
   "fleet",
   "settings",
 ]);
+
+const ASSISTANT_SECTIONS = new Set([
+  "customers","invoices","express-invoices","client-payments",
+  "express-client-payments","orders","deliveries","expenses","stock","production","grv",
+]);
+
+export function userCanAccessAssistant(user) {
+  if (!user?.is_worker) return true;
+  return user.is_stock_only_worker || (user.allowed_sections || []).some((section) => ASSISTANT_SECTIONS.has(section));
+}
 
 export function isSectionAvailableForCompany(companyId, section) {
   return companyId !== "imraan-plastics" || IMRAAN_PLASTICS_SECTIONS.has(section);

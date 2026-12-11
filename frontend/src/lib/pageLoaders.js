@@ -4,6 +4,7 @@ const invoiceEditor = () => import("@/pages/InvoiceEditor");
 
 export const pageLoaders = {
   "/": () => import("@/pages/Dashboard"),
+  "/assistant": () => import("@/pages/Assistant"),
   "/customers": () => import("@/pages/Customers"),
   "/suppliers": () => import("@/pages/Suppliers"),
   "/client-payments": () => import("@/pages/ClientPayments"),
