@@ -27,7 +27,7 @@ const AGENT_SKILLS = [
 const VOICE_PREFERENCES_KEY = "assistant-voice-preferences";
 const DEFAULT_VOICE_PREFERENCES = { voiceURI: "", rate: 0.94, pitch: 1.02, volume: 1 };
 const LOCAL_OLLAMA_URL = "http://127.0.0.1:11434/v1/chat/completions";
-const LOCAL_OLLAMA_MODEL = "qwen2.5:3b";
+const LOCAL_OLLAMA_MODEL = "qwen3.5:4b";
 const MAX_LOCAL_TOOL_ROUNDS = 4;
 
 async function streamLocalOllama(messages, tools, onDelta) {
