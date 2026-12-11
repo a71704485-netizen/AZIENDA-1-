@@ -4,7 +4,7 @@ import { api, apiError, invalidateGetCache } from "@/lib/api";
 import { fmtDate, fmtDateTime, fmtMoney } from "@/lib/format";
 import { Card, Btn, PageHeader } from "@/components/common";
 import { InvoiceDocument } from "@/components/InvoiceDocument";
-import { Sparkles, Send, Plus, Trash2, MessageSquare, Mic, X, LoaderCircle } from "lucide-react";
+import { Sparkles, Send, Plus, Trash2, MessageSquare, Mic, X, LoaderCircle, Square } from "lucide-react";
 import { listViewState, loadListRequest } from "@/lib/listRequest.mjs";
 import { downloadAssistantReportPdf } from "@/lib/assistantReportPdf.mjs";
 import { selectAssistantLocalTools } from "@/lib/assistantLocalTools.mjs";
@@ -30,12 +30,13 @@ const LOCAL_OLLAMA_URL = "http://127.0.0.1:11434/v1/chat/completions";
 const LOCAL_OLLAMA_MODEL = "qwen2.5:3b";
 const MAX_LOCAL_TOOL_ROUNDS = 2;
 
-async function streamLocalOllama(messages, tools, onDelta) {
+async function streamLocalOllama(messages, tools, onDelta, signal) {
   let response;
   try {
     response = await fetch(LOCAL_OLLAMA_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal,
       body: JSON.stringify({
         model: LOCAL_OLLAMA_MODEL,
         messages,
@@ -46,7 +47,8 @@ async function streamLocalOllama(messages, tools, onDelta) {
         stream: true,
       }),
     });
-  } catch {
+  } catch (error) {
+    if (error?.name === "AbortError") throw error;
     throw new Error("Ollama non è raggiungibile da questo browser. Avvia Ollama e autorizza l’origine di questa app.");
   }
   if (!response.ok) {
@@ -687,6 +689,7 @@ export default function Assistant() {
   const busyRef = useRef(false);
   const voiceErrorRef = useRef("");
   const sendGenerationRef = useRef(0);
+  const generationAbortRef = useRef(null);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
 
@@ -992,7 +995,9 @@ export default function Assistant() {
     const msg = (text ?? input).trim();
     if (!msg || busyRef.current) return;
     const requestId = sendGenerationRef.current + 1;
+    const controller = new AbortController();
     sendGenerationRef.current = requestId;
+    generationAbortRef.current = controller;
     busyRef.current = true;
     setInput(""); setBusy(true); setAgentStatus({ status: "Analyzing the request", step: 1, maxSteps: MAX_LOCAL_TOOL_ROUNDS });
     if (voice) {
@@ -1003,6 +1008,8 @@ export default function Assistant() {
     const append = (t) => setMessages((m) => { const c = [...m]; c[c.length - 1] = { ...c[c.length - 1], content: c[c.length - 1].content + t }; return c; });
     let spokenReply = "";
     let pendingActionSummary = "";
+    let preparedSessionId = null;
+    let assistantReply = "";
     try {
       invalidateGetCache();
       const prepared = await api.post("/assistant/local/prepare", {
@@ -1011,9 +1018,9 @@ export default function Assistant() {
         voice_mode: voice,
       });
       setSid(prepared.session_id);
+      preparedSessionId = prepared.session_id;
       const conversation = prepared.messages;
       const tools = selectAssistantLocalTools(msg, prepared.tools);
-      let assistantReply = "";
       let needsFinalResponse = false;
       const applyToolEvent = (event) => {
         if (event.type === "report_ready") {
@@ -1048,7 +1055,7 @@ export default function Assistant() {
           append(delta);
           assistantReply += delta;
           spokenReply += delta;
-        });
+        }, controller.signal);
         if (!toolCalls.length) break;
         if (step === MAX_LOCAL_TOOL_ROUNDS) needsFinalResponse = true;
         conversation.push({
@@ -1063,6 +1070,9 @@ export default function Assistant() {
           })),
         });
         for (const call of toolCalls) {
+          if (controller.signal.aborted) {
+            throw new DOMException("Generation stopped", "AbortError");
+          }
           const toolName = call.function.name;
           setAgentStatus({
             status: "Working through the ERP task",
@@ -1094,7 +1104,7 @@ export default function Assistant() {
           append(delta);
           assistantReply += delta;
           spokenReply += delta;
-        });
+        }, controller.signal);
       }
 
       await api.post("/assistant/local/complete", {
@@ -1113,18 +1123,39 @@ export default function Assistant() {
         await speakText(voiceParts.filter(Boolean).join(" "));
       }
     } catch (e) {
-      setMessages((m) => m.slice(0, -1));
-      toast.error(e.message);
-      setInput(msg);
-      if (voice && voiceModeRef.current) await speakText(`Si è verificato un errore: ${e.message}`);
+      if (e?.name === "AbortError") {
+        if (preparedSessionId) {
+          try {
+            await api.post("/assistant/local/complete", {
+              session_id: preparedSessionId,
+              content: assistantReply,
+            });
+            await loadSessions({ showLoading: false });
+          } catch (saveError) {
+            toast.error(`Risposta interrotta, ma non salvata: ${apiError(saveError)}`);
+          }
+        }
+        setAgentStatus({ status: "Risposta interrotta", done: true });
+        if (voice && voiceModeRef.current) setVoiceStatus("ready");
+      } else {
+        setMessages((m) => m.slice(0, -1));
+        toast.error(e.message);
+        setInput(msg);
+        if (voice && voiceModeRef.current) await speakText(`Si è verificato un errore: ${e.message}`);
+      }
     } finally {
       if (sendGenerationRef.current === requestId) {
+        generationAbortRef.current = null;
         busyRef.current = false;
         setBusy(false);
       }
     }
   };
   sendRef.current = send;
+
+  const stopGeneration = () => {
+    generationAbortRef.current?.abort();
+  };
 
   const handleVoiceTranscript = async (transcript) => {
     const normalized = transcript
@@ -1228,9 +1259,15 @@ export default function Assistant() {
           <form onSubmit={(e) => { e.preventDefault(); send(); }} className="border-t border-border bg-white p-3 flex gap-2">
             <input value={input} onChange={(e) => setInput(e.target.value)} placeholder="Ask about debtors, stock, orders, invoices..." disabled={busy}
               className="flex-1 rounded-lg border border-input px-3 py-2.5 text-sm outline-none focus:ring-2 focus:ring-primary/30" data-testid="chat-input" />
-            <Btn type="button" variant="outline" onClick={openVoiceMode} disabled={busy} data-testid="assistant-voice-btn" aria-label="Open voice mode">
-              <Mic size={16} /><span className="hidden sm:inline">Voice</span>
-            </Btn>
+            {busy && !voiceMode ? (
+              <Btn type="button" variant="outline" onClick={stopGeneration} data-testid="assistant-stop-btn" aria-label="Stop assistant response">
+                <Square size={16} /><span>Stop</span>
+              </Btn>
+            ) : (
+              <Btn type="button" variant="outline" onClick={openVoiceMode} disabled={busy} data-testid="assistant-voice-btn" aria-label="Open voice mode">
+                <Mic size={16} /><span className="hidden sm:inline">Voice</span>
+              </Btn>
+            )}
             <Btn type="submit" disabled={busy || !input.trim()} data-testid="chat-send-btn"><Send size={16} /> {busy ? "..." : "Send"}</Btn>
           </form>
         </Card>
