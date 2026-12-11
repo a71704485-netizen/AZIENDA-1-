@@ -22,6 +22,20 @@ test("uses fixed model and rejects write tools",async()=>{
   const rejected=await worker.fetch(request({messages:[{role:"user",content:"create"}],tools:[{type:"function",function:{name:"create_invoice",parameters:{type:"object"}}}]}),env());
   assert.equal(rejected.status,400);
 });
+test("forwards greetings to the model instead of returning a fixed response",async()=>{
+  let input;
+  const response=await worker.fetch(request({messages:[{role:"user",content:"Hi"}]}),env({AI:{run:async(_model,body)=>{input=body;return{choices:[{message:{content:"Hello from the model"}}]}}}}));
+  assert.equal(response.status,200);
+  assert.equal(input.messages[0].content,"Hi");
+  assert.equal((await response.json()).choices[0].message.content,"Hello from the model");
+});
+test("preserves the model's streaming response",async()=>{
+  const stream=new ReadableStream({start(controller){controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"Hello"}}]}\n\n'));controller.close()}});
+  const response=await worker.fetch(request({messages:[{role:"user",content:"Hi"}],stream:true}),env({AI:{run:async()=>stream}}));
+  assert.equal(response.status,200);
+  assert.match(response.headers.get("Content-Type"),/text\/event-stream/);
+  assert.match(await response.text(),/"content":"Hello"/);
+});
 test("returns quota error without fallback",async()=>{
   const response=await worker.fetch(request(),env({AI:{run:async()=>{throw new Error("neuron quota exceeded")}}}));
   assert.equal(response.status,429);assert.match((await response.json()).error,/No paid fallback/);

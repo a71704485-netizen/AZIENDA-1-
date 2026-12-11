@@ -19172,23 +19172,22 @@ async def _assistant_search_invoices(query, invoice_type, user):
 
 async def _assistant_search_payments(query, invoice_type, user):
     express = invoice_type == "express"
-    invoice_filter = {"invoice_type": "express"} if express else {"invoice_type": {"$ne": "express"}}
-    invoices = await db.invoices.find({**invoice_filter, "archived": {"$ne": True}}, {"_id":0,"id":1,"number":1,"customer_name":1}).to_list(5000)
-    invoice_by_id = {row["id"]: row for row in invoices}
-    records = await db.payments.find({
-        "archived":{"$ne":True},
-        "reversed":{"$ne":True},
-        "$or":[
-            {"invoice_id":{"$in":list(invoice_by_id)}},
-            {"other_balance_payment":True,"express":express},
-            {"advance_payment":True,"express":express},
-        ],
-    }, {"_id":0,"invoice_id":1,"date":1,"customer_name":1,"invoice_number":1,"amount":1,"method":1,"reference":1,"express":1}).sort("created_at",-1).to_list(1000)
+    invoices = await get_invoices(express=express, user=user)
+    invoice_by_id = {row["id"]: row for row in invoices if row.get("id")}
+    records = (await get_payments(user=user))[:1000]
     items=[]
     fields=("date","customer_name","invoice_number","amount","method","reference")
     for row in records:
-        invoice=invoice_by_id.get(row.get("invoice_id"))
-        if row.get("invoice_id") and not invoice:
+        if row.get("archived") or row.get("reversed"):
+            continue
+        invoice_id = row.get("invoice_id")
+        invoice = invoice_by_id.get(invoice_id)
+        if invoice_id and not invoice:
+            continue
+        if not invoice_id and not (
+            (row.get("other_balance_payment") or row.get("advance_payment"))
+            and bool(row.get("express")) == express
+        ):
             continue
         item={"date":row.get("date"),"customer_name":row.get("customer_name") or (invoice or {}).get("customer_name"),"invoice_number":row.get("invoice_number") or (invoice or {}).get("number"),"amount":row.get("amount"),"method":row.get("method"),"reference":row.get("reference")}
         if _assistant_text_matches(query, *(item.get(key) for key in fields)):
