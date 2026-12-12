@@ -69,7 +69,10 @@ async def stream_assistant_completion(
         async with httpx.AsyncClient(timeout=timeout) as client:
             async with client.stream(
                 "POST", url,
-                headers={"Authorization": f"Bearer {secret}"},
+                headers={
+                    "Authorization": f"Bearer {secret}",
+                    "User-Agent": "superiqfoam-erp-assistant/1.0",
+                },
                 json=payload,
             ) as response:
                 if response.status_code >= 400:
